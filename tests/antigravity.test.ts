@@ -89,7 +89,8 @@ test("shared Antigravity permission policy scopes files to the workspace and all
   assert.equal(decide({ kind: "execute", rawInput: { CommandLine: "echo hi" } }), false);
   assert.equal(decide({ kind: "other", title: "Run invoke_subagent?" }), false);
   assert.equal(decide({ toolCallId: "interaction_1", kind: "other", title: "Pick one" }), false);
-  assert.equal(decide({ kind: "fetch", title: "Run read_url_content?" }), true);
+  assert.equal(decide({ kind: "fetch", title: "Run read_url_content?", rawInput: { Url: "http://127.0.0.1:8080/admin" } }), false);
+  assert.equal(decide({ kind: "fetch", title: "Run read_url_content?", rawInput: { Url: "https://example.com" } }), false);
   assert.equal(decide({ kind: "search", title: "Run search_web?", rawInput: { query: "weather" } }), true);
   assert.equal(decide({ kind: "search", title: "Run grep_search?", rawInput: { SearchPath: "/etc" } }), false);
   assert.equal(decide({ kind: "search", title: "Run grep_search?", rawInput: { SearchPath: root } }), false);
@@ -123,6 +124,7 @@ test("Antigravity profile settings, environment sanitization, and workspace isol
   assert.deepEqual(settings.auth, { type: "oauth-personal" });
   assert.equal(settings.toolPermission, "strict");
   assert.ok(settings.permissions.deny.includes("command(*)"));
+  assert.ok(settings.permissions.deny.includes("read_url(*)"));
   assert.ok(settings.permissions.ask.includes("read_file(*)"));
 
   const env = antigravityEnvironment(profile, sharedSource, auth);
