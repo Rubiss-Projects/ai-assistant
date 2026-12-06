@@ -21,6 +21,7 @@ import {
   antigravityAuthConfigIssue,
   antigravityEnvironment,
   antigravityPermissionDecision,
+  assertAntigravityWorkspaceSafeForSharedMode,
   configuredAntigravityAuth,
   extractAntigravityModelOptions,
   extractAntigravityThinkingConfig,
@@ -371,6 +372,7 @@ export class AntigravityProvider implements Provider {
     if (configIssue) throw new Error(configIssue);
 
     const securityMode = configuredSecurityMode();
+    assertAntigravityWorkspaceSafeForSharedMode(params.workingDirectory);
     const profile = prepareAntigravityProfile(process.env, auth);
     const env = antigravityEnvironment(profile, process.env, auth);
     const binary = resolveAntigravityBinary();
@@ -617,7 +619,7 @@ export class AntigravityProvider implements Provider {
     const binary = resolveAntigravityBinary();
     const profile = prepareAntigravityProfile(process.env, auth);
     const env = antigravityEnvironment(profile, process.env, auth);
-    const cwd = ensureProviderWorkingDirectory();
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ai-assistant-agy-status-"));
     const loginHint =
       auth.authMethod === "oauth-personal" || auth.authMethod === "oauth-business"
         ? `Run \`antigravity acp --gemini-dir ${profile.geminiHome} --app-data-dir antigravity-acp --login\` to sign in.`
@@ -682,6 +684,7 @@ export class AntigravityProvider implements Provider {
     } finally {
       this.activeClients.delete(client);
       await client.close();
+      fs.rmSync(cwd, { recursive: true, force: true });
     }
   }
 
