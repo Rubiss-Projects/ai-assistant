@@ -148,7 +148,7 @@ export const commands = [
         .addStringOption((opt) =>
           opt
             .setName("provider")
-            .setDescription("Provider name (copilot | codex | opencode | claude)")
+            .setDescription("Provider name (copilot | codex | opencode | claude | antigravity)")
             .setRequired(true)
         )
     )

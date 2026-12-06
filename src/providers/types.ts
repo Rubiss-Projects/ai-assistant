@@ -3,7 +3,7 @@ import type { ContextProfile, TransportContext } from "../common/sessionContext.
 import type { AccessPolicy, AccessSubject } from "../common/accessPolicy.js";
 import type { UserInstructionContext } from "../utils/userInstructions.js";
 
-export const PROVIDERS = ["copilot", "codex", "opencode", "claude"] as const;
+export const PROVIDERS = ["copilot", "codex", "opencode", "claude", "antigravity"] as const;
 export type ProviderName = (typeof PROVIDERS)[number];
 
 /** Normalizes a configured provider name; blank or unset selects Codex. */

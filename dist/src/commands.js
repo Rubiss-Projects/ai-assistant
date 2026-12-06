@@ -96,7 +96,7 @@ export const commands = [
         .setDescription("Switch the active provider for this session")
         .addStringOption((opt) => opt
         .setName("provider")
-        .setDescription("Provider name (copilot | codex | opencode | claude)")
+        .setDescription("Provider name (copilot | codex | opencode | claude | antigravity)")
         .setRequired(true)))
         .addSubcommand((sub) => sub.setName("current").setDescription("Show the active provider for this session")),
     new SlashCommandBuilder()
