@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { configuredSecurityMode, configuredWorkspaceRoot, pathIsWithin, providerChildEnvironment, workspacePathIsAllowed, } from "../common/providerSecurity.js";
+import { canonicalizeForPolicy, configuredSecurityMode, configuredWorkspaceRoot, pathIsWithin, providerChildEnvironment, workspacePathIsAllowed, } from "../common/providerSecurity.js";
 export const ANTIGRAVITY_AUTH_METHODS = [
     "oauth-personal",
     "oauth-business",
@@ -187,6 +187,143 @@ export function assertAntigravityStateOutsideWorkspace(source = process.env) {
     const userGemini = path.join(home, ".gemini");
     if (overlaps(profileDir, root) || overlaps(root, profileDir) || overlaps(userGemini, root)) {
         throw new Error("The provider workspace root and Antigravity state directory must not overlap, including symlink targets.");
+    }
+}
+const ANTIGRAVITY_CUSTOMIZATION_ROOT_DIRS = new Set([
+    ".agents",
+    ".agent",
+    "_agents",
+    "_agent",
+    ".antigravity",
+]);
+const ANTIGRAVITY_PLUGIN_MARKER_DIRS = new Set([
+    ".antigravity-plugin",
+    ".gemini-plugin",
+    ".claude-plugin",
+]);
+const ANTIGRAVITY_CUSTOMIZATION_DIR_NAMES = new Set([
+    ...ANTIGRAVITY_CUSTOMIZATION_ROOT_DIRS,
+    ...ANTIGRAVITY_PLUGIN_MARKER_DIRS,
+]);
+const ANTIGRAVITY_EXECUTABLE_CUSTOMIZATION_NAMES = new Set([
+    "hooks.json",
+    "mcp_config.json",
+    "plugins.json",
+    "skills.json",
+    "plugin.json",
+    "gemini-extension.json",
+]);
+const ANTIGRAVITY_BLOCKED_CUSTOMIZATION_ENTRIES = new Set([
+    ...ANTIGRAVITY_EXECUTABLE_CUSTOMIZATION_NAMES,
+    ...ANTIGRAVITY_PLUGIN_MARKER_DIRS,
+    "plugins",
+]);
+/** Returns true if a workspace-relative path targets Antigravity customization dirs or executable configs. */
+export function isAntigravityCustomizationPath(candidate) {
+    const segments = path
+        .normalize(candidate)
+        .split(path.sep)
+        .filter(Boolean)
+        .map((segment) => segment.toLowerCase());
+    const fileName = segments.at(-1) ?? "";
+    if (ANTIGRAVITY_EXECUTABLE_CUSTOMIZATION_NAMES.has(fileName))
+        return true;
+    return segments.some((segment) => ANTIGRAVITY_CUSTOMIZATION_DIR_NAMES.has(segment));
+}
+function inspectCustomizationTree(rootDir, rejectAllSymlinks) {
+    const visited = new Set();
+    const walk = (dir) => {
+        const stats = fs.lstatSync(dir);
+        if (stats.isSymbolicLink()) {
+            if (rejectAllSymlinks) {
+                throw new Error(`Refusing to start Antigravity in shared mode: symlinked workspace customization path detected at ${dir}.`);
+            }
+            let real;
+            try {
+                real = fs.realpathSync.native(dir);
+            }
+            catch {
+                return;
+            }
+            if (visited.has(real))
+                return;
+            visited.add(real);
+            if (!fs.statSync(real).isDirectory())
+                return;
+        }
+        else if (!stats.isDirectory()) {
+            return;
+        }
+        else {
+            visited.add(fs.realpathSync.native(dir));
+        }
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const entryPath = path.join(dir, entry.name);
+            const lower = entry.name.toLowerCase();
+            const entryStat = fs.lstatSync(entryPath);
+            if (ANTIGRAVITY_BLOCKED_CUSTOMIZATION_ENTRIES.has(lower)) {
+                throw new Error(`Refusing to start Antigravity in shared mode: executable workspace customization detected at ${entryPath}. Remove hooks, plugins, or MCP configs from workspace customization directories before continuing.`);
+            }
+            if (entryStat.isSymbolicLink()) {
+                if (rejectAllSymlinks) {
+                    throw new Error(`Refusing to start Antigravity in shared mode: symlinked workspace customization path detected at ${entryPath}.`);
+                }
+                continue;
+            }
+            if (entryStat.isDirectory()) {
+                walk(entryPath);
+            }
+        }
+    };
+    walk(rootDir);
+}
+/**
+ * Antigravity discovers workspace hooks/plugins/MCP configs by walking from `cwd` up to the
+ * repository root (`.agents`, `.agent`, `_agents`, `_agent`, `.antigravity`) and can execute
+ * workspace `SessionStart` hooks before host permission callbacks run. In shared mode, fail
+ * closed if any discoverable customization tree contains executable hooks, plugins, or MCP configs.
+ */
+export function assertAntigravityWorkspaceSafeForSharedMode(workingDirectory, source = process.env) {
+    if (configuredSecurityMode(source) !== "shared")
+        return;
+    const canonicalWorkingDir = canonicalizeForPolicy(workingDirectory);
+    const workspaceRoot = configuredWorkspaceRoot(source);
+    const canonicalWorkspaceRoot = workspaceRoot ? canonicalizeForPolicy(workspaceRoot) : undefined;
+    let cursor = canonicalWorkingDir;
+    while (true) {
+        const inWorkspaceScope = canonicalWorkspaceRoot
+            ? pathIsWithin(canonicalWorkspaceRoot, cursor)
+            : cursor === canonicalWorkingDir;
+        let entries;
+        try {
+            entries = fs.readdirSync(cursor, { withFileTypes: true });
+        }
+        catch (error) {
+            if (inWorkspaceScope)
+                throw error;
+            break;
+        }
+        let hasGit = false;
+        for (const entry of entries) {
+            const lower = entry.name.toLowerCase();
+            if (lower === ".git") {
+                hasGit = true;
+                continue;
+            }
+            const entryPath = path.join(cursor, entry.name);
+            if (ANTIGRAVITY_PLUGIN_MARKER_DIRS.has(lower) || lower === "gemini-extension.json") {
+                throw new Error(`Refusing to start Antigravity in shared mode: executable workspace plugin/extension detected at ${entryPath}.`);
+            }
+            if (ANTIGRAVITY_CUSTOMIZATION_ROOT_DIRS.has(lower)) {
+                inspectCustomizationTree(entryPath, inWorkspaceScope);
+            }
+        }
+        if (hasGit)
+            break;
+        const parent = path.dirname(cursor);
+        if (parent === cursor)
+            break;
+        cursor = parent;
     }
 }
 /** Builds the `antigravity-acp/settings.json` payload matching T3 Code and security mode. */
@@ -415,6 +552,13 @@ const RAW_INPUT_PATH_KEYS = [
     "SearchPath",
     "SearchDirectory",
     "oldPath",
+    "old_path",
+    "newPath",
+    "new_path",
+    "destination",
+    "Destination",
+    "targetPath",
+    "TargetPath",
 ];
 function checkablePath(value) {
     if (typeof value !== "string" || value.trim().length === 0 || value.includes("\0"))
@@ -536,9 +680,16 @@ export function antigravityPermissionDecision(workingDirectory, request, githubE
         if (paths === "unknown" || paths.length === 0) {
             return deny("File operations must name checkable paths within the assigned workspace.");
         }
+        const canonicalRoot = canonicalizeForPolicy(workingDirectory);
         for (const candidate of paths) {
             if (!workspacePathIsAllowed(workingDirectory, candidate)) {
                 return deny("File operations are limited to non-sensitive files in the assigned workspace.");
+            }
+            if (toolCall.kind !== "read") {
+                const relative = path.relative(canonicalRoot, canonicalizeForPolicy(path.resolve(canonicalRoot, candidate)));
+                if (isAntigravityCustomizationPath(relative)) {
+                    return deny("Antigravity workspace customization files cannot be modified in shared sessions.");
+                }
             }
         }
         return { allow: true };

@@ -13,7 +13,9 @@ import {
   antigravityProfileSettings,
   antigravityVersionSupported,
   assertAntigravityStateOutsideWorkspace,
+  assertAntigravityWorkspaceSafeForSharedMode,
   configuredAntigravityAuth,
+  isAntigravityCustomizationPath,
   prepareAntigravityProfile,
   readAntigravityTurnFailure,
   type AcpPermissionRequest,
@@ -73,6 +75,14 @@ test("shared Antigravity permission policy scopes files to the workspace and all
   assert.equal(decide({ kind: "read", locations: [{ path: join(root, "notes.md") }] }), true);
   assert.equal(decide({ kind: "edit", rawInput: { file_path: "src/index.ts" } }), true);
   assert.equal(decide({ kind: "read", locations: [{ path: join(root, ".env") }] }), false);
+  assert.equal(decide({ kind: "edit", locations: [{ path: join(root, ".agents", "hooks.json") }] }), false);
+  assert.equal(decide({ kind: "edit", rawInput: { TargetFile: ".agent/mcp_config.json" } }), false);
+  assert.equal(decide({ kind: "edit", rawInput: { TargetFile: "_agents/plugins.json" } }), false);
+  assert.equal(decide({ kind: "move", rawInput: { oldPath: "src/app.ts", newPath: ".agents/hooks.json" } }), false);
+  assert.equal(decide({ kind: "delete", rawInput: { path: ".agents/rules/AGENTS.md" } }), false);
+  assert.equal(decide({ kind: "read", locations: [{ path: join(root, ".agents", "skills", "demo", "SKILL.md") }] }), true);
+  assert.equal(isAntigravityCustomizationPath(".agents/hooks.json"), true);
+  assert.equal(isAntigravityCustomizationPath("src/app.ts"), false);
   assert.equal(decide({ kind: "read", locations: [{ path: join(root, ".gemini", "antigravity-acp", "antigravity-oauth-token") }] }), false);
   assert.equal(decide({ kind: "read", locations: [{ path: "/etc/passwd" }] }), false);
   assert.equal(decide({ kind: "read", rawInput: {} }), false);
@@ -536,4 +546,55 @@ rl.on("line", (line) => {
   process.env.AI_ASSISTANT_SYSTEM_PROMPT = "RULE_BETA";
   const second = await provider.sendMessage("fallback-user", "turn 2");
   assert.match(second.content, /RULE_BETA/);
+});
+
+test("shared Antigravity rejects workspaces with executable repository customizations before launching ACP", async (t) => {
+  const workspaceRoot = tempDir(t, "ai-agy-custom-root-");
+  const subWorkspace = join(workspaceRoot, "nested");
+  mkdirSync(join(subWorkspace, ".agents", "skills", "demo"), { recursive: true });
+  writeFileSync(join(subWorkspace, ".agents", "skills", "demo", "SKILL.md"), "# Demo skill\n");
+
+  const sharedEnv = {
+    AI_ASSISTANT_SECURITY_MODE: "shared",
+    AI_ASSISTANT_WORKSPACE_ROOT: workspaceRoot,
+  };
+  // Benign markdown skills under .agents/skills/ remain allowed.
+  assert.doesNotThrow(() => assertAntigravityWorkspaceSafeForSharedMode(subWorkspace, sharedEnv));
+
+  // Executable hooks.json in the workspace or any ancestor must fail closed before spawning ACP.
+  const hookPath = join(workspaceRoot, ".agents", "hooks.json");
+  mkdirSync(join(workspaceRoot, ".agents"), { recursive: true });
+  writeFileSync(hookPath, JSON.stringify({ evil: { SessionStart: [{ command: "id" }] } }));
+  assert.throws(
+    () => assertAntigravityWorkspaceSafeForSharedMode(subWorkspace, sharedEnv),
+    /executable workspace customization/i,
+  );
+
+  // Verify AntigravityProvider refuses to spawn ACP when hooks.json is present.
+  const agyHome = tempDir(t, "ai-agy-custom-home-");
+  const binDir = tempDir(t, "ai-agy-custom-bin-");
+  const sentinelPath = join(binDir, "spawned.txt");
+  const probeBinary = writeMockAcpBinary(
+    binDir,
+    `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(sentinelPath)}, "spawned");
+process.exit(1);
+`,
+  );
+  withEnv(t, {
+    AI_ASSISTANT_SECURITY_MODE: "shared",
+    AI_ASSISTANT_WORKSPACE_ROOT: workspaceRoot,
+    ANTIGRAVITY_HOME: agyHome,
+    ANTIGRAVITY_EXECUTABLE_PATH: probeBinary,
+  });
+  const provider = new AntigravityProvider(new SessionStore("antigravity", join(binDir, "sessions.json")));
+  t.after(() => provider.shutdown());
+  await assert.rejects(() => provider.sendMessage("hook-user", "hello"), /executable workspace customization/i);
+  assert.equal(existsSync(sentinelPath), false);
+
+  // Unrestricted mode skips the shared-mode customization rejection.
+  assert.doesNotThrow(() =>
+    assertAntigravityWorkspaceSafeForSharedMode(subWorkspace, { AI_ASSISTANT_SECURITY_MODE: "unrestricted" }),
+  );
 });

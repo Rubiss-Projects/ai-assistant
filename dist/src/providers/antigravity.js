@@ -10,7 +10,7 @@ import { RulesetToolSessions, rulesetToolPrompt } from "../common/rulesetToolBri
 import { GitHubContributionSessions, githubContributionPrompt } from "../common/githubContributionToolBridge.js";
 import { configuredMilliseconds, providerTimeout, startProgressUpdates } from "../common/runLifecycle.js";
 import { configuredSecurityMode, ensureProviderWorkingDirectory, resolveConfiguredWorkspace, } from "../common/providerSecurity.js";
-import { AntigravityAcpClient, antigravityAppendsSystemPrompt, antigravityAuthConfigIssue, antigravityEnvironment, antigravityPermissionDecision, configuredAntigravityAuth, extractAntigravityModelOptions, extractAntigravityThinkingConfig, flattenSelectOptionItems, isAntigravityMissingOrBrokenSessionError, isAntigravitySignInRequiredError, normalizeAcpConfigOptions, prepareAntigravityProfile, readAntigravityLastStepIndex, readAntigravityTranscriptHistory, readAntigravityTurnFailure, removeAntigravitySessionFiles, resolveAntigravityBinary, resolveAntigravityHome, selectAntigravityPermissionResponse, } from "./antigravityAcp.js";
+import { AntigravityAcpClient, antigravityAppendsSystemPrompt, antigravityAuthConfigIssue, antigravityEnvironment, antigravityPermissionDecision, assertAntigravityWorkspaceSafeForSharedMode, configuredAntigravityAuth, extractAntigravityModelOptions, extractAntigravityThinkingConfig, flattenSelectOptionItems, isAntigravityMissingOrBrokenSessionError, isAntigravitySignInRequiredError, normalizeAcpConfigOptions, prepareAntigravityProfile, readAntigravityLastStepIndex, readAntigravityTranscriptHistory, readAntigravityTurnFailure, removeAntigravitySessionFiles, resolveAntigravityBinary, resolveAntigravityHome, selectAntigravityPermissionResponse, } from "./antigravityAcp.js";
 import { RunTimeoutError, UnsupportedError, } from "./types.js";
 function readPackageVersion() {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -250,6 +250,7 @@ export class AntigravityProvider {
         if (configIssue)
             throw new Error(configIssue);
         const securityMode = configuredSecurityMode();
+        assertAntigravityWorkspaceSafeForSharedMode(params.workingDirectory);
         const profile = prepareAntigravityProfile(process.env, auth);
         const env = antigravityEnvironment(profile, process.env, auth);
         const binary = resolveAntigravityBinary();
@@ -469,7 +470,7 @@ export class AntigravityProvider {
         const binary = resolveAntigravityBinary();
         const profile = prepareAntigravityProfile(process.env, auth);
         const env = antigravityEnvironment(profile, process.env, auth);
-        const cwd = ensureProviderWorkingDirectory();
+        const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ai-assistant-agy-status-"));
         const loginHint = auth.authMethod === "oauth-personal" || auth.authMethod === "oauth-business"
             ? `Run \`antigravity acp --gemini-dir ${profile.geminiHome} --app-data-dir antigravity-acp --login\` to sign in.`
             : configIssue ?? "Check Antigravity authentication environment variables.";
@@ -535,6 +536,7 @@ export class AntigravityProvider {
         finally {
             this.activeClients.delete(client);
             await client.close();
+            fs.rmSync(cwd, { recursive: true, force: true });
         }
     }
     async getHistory(userId) {
