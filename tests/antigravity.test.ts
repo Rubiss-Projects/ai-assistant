@@ -727,3 +727,46 @@ test("shared workspace lane serializes Antigravity and other providers on overla
   await Promise.all([outer, queuedAgy]);
   assert.deepEqual(nestedEvents, ["outer:start", "inner:run", "outer:end", "agy:run"]);
 });
+
+test("evaluateParticipation validates isolation against its temporary directory in unrestricted mode", async (t) => {
+  const dataRoot = tempDir(t, "ai-agy-unrestricted-data-");
+  const nestedState = join(dataRoot, "antigravity");
+  const binDir = tempDir(t, "ai-agy-eval-bin-");
+  const mockBinary = writeMockAcpBinary(
+    binDir,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { version: "1.5.25" }, agentCapabilities: {} } });
+  } else if (msg.method === "authenticate" || msg.method === "session/set_mode" || msg.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "eval-sess-1" } });
+  } else if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: '{"participate":false}' } } },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+  );
+
+  withEnv(t, {
+    AI_ASSISTANT_SECURITY_MODE: "unrestricted",
+    AI_ASSISTANT_WORKSPACE_ROOT: dataRoot,
+    ANTIGRAVITY_HOME: nestedState,
+    ANTIGRAVITY_EXECUTABLE_PATH: mockBinary,
+  });
+
+  const provider = new AntigravityProvider(new SessionStore("antigravity", join(binDir, "sessions.json")));
+  t.after(() => provider.shutdown());
+  const raw = await provider.evaluateParticipation("classify this", { effort: "low", timeoutMs: 5_000 });
+  assert.equal(raw, '{"participate":false}');
+});
