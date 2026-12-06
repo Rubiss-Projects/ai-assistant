@@ -536,91 +536,106 @@ export class AntigravityProvider implements Provider {
     const configIssue = antigravityAuthConfigIssue(auth);
     if (configIssue) throw new Error(configIssue);
 
-    const sharedSource = { ...process.env, AI_ASSISTANT_SECURITY_MODE: "shared" };
-    const profile = prepareAntigravityProfile(sharedSource, auth);
-    const env = antigravityEnvironment(profile, sharedSource, auth);
-    const binary = resolveAntigravityBinary();
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ai-assistant-agy-classify-"));
-
-    let sessionId: string | undefined;
-    let outputText = "";
-    let latestConfigOptions: AcpConfigOption[] = [];
-    let rejectTool!: (error: Error) => void;
-    const toolRejected = new Promise<never>((_resolve, reject) => {
-      rejectTool = reject;
-    });
-
-    const client = new AntigravityAcpClient({
-      binary,
-      profile,
-      auth,
-      cwd,
-      env,
-      clientVersion: PACKAGE_VERSION,
-      onPermissionRequest: () => {
-        rejectTool(new Error("Antigravity participation evaluator requested tool permission."));
-        return { outcome: { outcome: "cancelled" } };
-      },
-      onSessionUpdate: (notification) => {
-        if (sessionId && notification.sessionId && notification.sessionId !== sessionId) return;
-        const { update } = notification;
-        if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-          rejectTool(new Error("Antigravity participation evaluator attempted tool work."));
-          return;
-        }
-        if (update.sessionUpdate === "config_option_update") {
-          latestConfigOptions = normalizeAcpConfigOptions(update.configOptions);
-          return;
-        }
-        if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
-          outputText += update.content.text;
-        }
-      },
-    });
-
-    this.activeClients.add(client);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error("Participation evaluator timed out.")), options.timeoutMs);
-    });
-
-    const run = async (): Promise<string> => {
-      const init = await client.initialize();
-      await client.authenticate();
-      const systemPrompt =
-        "Classify the supplied conversation using the supplied policy. Do not use tools, read or write files, run commands, or ask questions. Return only the decision JSON.";
-      const created = await client.createSession({ cwd, mcpServers: [], systemPrompt, init });
-      sessionId = created.sessionId;
-      await client.setMode(sessionId, "default");
-
-      const requestedModel =
-        options.model ?? process.env.ANTIGRAVITY_PARTICIPATION_MODEL?.trim() ?? DEFAULT_ANTIGRAVITY_PARTICIPATION_MODEL;
-      const availableModels = extractAntigravityModelOptions(
-        normalizeAcpConfigOptions(created.configOptions),
-        created.models,
-      );
-      const selectedModel =
-        availableModels.length === 0 || availableModels.some((item) => item.id === requestedModel)
-          ? requestedModel
-          : configuredAntigravityModel();
-      await this.applyModelAndEffort(client, sessionId, created, selectedModel, "low", () => latestConfigOptions);
-
-      const finalPrompt = antigravityAppendsSystemPrompt(init) ? prompt : `${systemPrompt}\n\n${prompt}`;
-      const result = await client.prompt(sessionId, [{ type: "text", text: finalPrompt }]);
-      if (result.stopReason === "cancelled" || result.stopReason === "refusal") {
-        throw new Error(`Antigravity participation evaluator stopped (${result.stopReason}).`);
-      }
-      return outputText.trim();
+    const explicitHome = process.env.ANTIGRAVITY_HOME?.trim();
+    const sharedSource = {
+      ...process.env,
+      AI_ASSISTANT_SECURITY_MODE: "shared",
+      AI_ASSISTANT_WORKSPACE_ROOT: cwd,
+      ...(explicitHome ? { ANTIGRAVITY_HOME: path.resolve(explicitHome) } : {}),
     };
 
+    let profile: ReturnType<typeof prepareAntigravityProfile> | undefined;
+    let client: AntigravityAcpClient | undefined;
+    let sessionId: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
     try {
-      return await Promise.race([run(), toolRejected, timedOut]);
+      profile = prepareAntigravityProfile(sharedSource, auth);
+      const env = antigravityEnvironment(profile, sharedSource, auth);
+      const binary = resolveAntigravityBinary();
+
+      let outputText = "";
+      let latestConfigOptions: AcpConfigOption[] = [];
+      let rejectTool!: (error: Error) => void;
+      const toolRejected = new Promise<never>((_resolve, reject) => {
+        rejectTool = reject;
+      });
+
+      const acpClient = new AntigravityAcpClient({
+        binary,
+        profile,
+        auth,
+        cwd,
+        env,
+        clientVersion: PACKAGE_VERSION,
+        onPermissionRequest: () => {
+          rejectTool(new Error("Antigravity participation evaluator requested tool permission."));
+          return { outcome: { outcome: "cancelled" } };
+        },
+        onSessionUpdate: (notification) => {
+          if (sessionId && notification.sessionId && notification.sessionId !== sessionId) return;
+          const { update } = notification;
+          if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+            rejectTool(new Error("Antigravity participation evaluator attempted tool work."));
+            return;
+          }
+          if (update.sessionUpdate === "config_option_update") {
+            latestConfigOptions = normalizeAcpConfigOptions(update.configOptions);
+            return;
+          }
+          if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+            outputText += update.content.text;
+          }
+        },
+      });
+      client = acpClient;
+      this.activeClients.add(acpClient);
+
+      const timedOut = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Participation evaluator timed out.")), options.timeoutMs);
+      });
+
+      const run = async (): Promise<string> => {
+        const init = await acpClient.initialize();
+        await acpClient.authenticate();
+        const systemPrompt =
+          "Classify the supplied conversation using the supplied policy. Do not use tools, read or write files, run commands, or ask questions. Return only the decision JSON.";
+        const created = await acpClient.createSession({ cwd, mcpServers: [], systemPrompt, init });
+        sessionId = created.sessionId;
+        await acpClient.setMode(sessionId, "default");
+
+        const requestedModel =
+          options.model ?? process.env.ANTIGRAVITY_PARTICIPATION_MODEL?.trim() ?? DEFAULT_ANTIGRAVITY_PARTICIPATION_MODEL;
+        const availableModels = extractAntigravityModelOptions(
+          normalizeAcpConfigOptions(created.configOptions),
+          created.models,
+        );
+        const selectedModel =
+          availableModels.length === 0 || availableModels.some((item) => item.id === requestedModel)
+            ? requestedModel
+            : configuredAntigravityModel();
+        await this.applyModelAndEffort(acpClient, sessionId, created, selectedModel, "low", () => latestConfigOptions);
+
+        const finalPrompt = antigravityAppendsSystemPrompt(init) ? prompt : `${systemPrompt}\n\n${prompt}`;
+        const result = await acpClient.prompt(sessionId, [{ type: "text", text: finalPrompt }]);
+        if (result.stopReason === "cancelled" || result.stopReason === "refusal") {
+          throw new Error(`Antigravity participation evaluator stopped (${result.stopReason}).`);
+        }
+        return outputText.trim();
+      };
+
+      const running = run();
+      running.catch(() => {});
+      return await Promise.race([running, toolRejected, timedOut]);
     } finally {
       clearTimeout(timer);
-      if (sessionId) client.cancel(sessionId);
-      this.activeClients.delete(client);
-      await client.close();
-      removeAntigravitySessionFiles(profile.geminiHome, sessionId);
+      if (client) {
+        if (sessionId) client.cancel(sessionId);
+        this.activeClients.delete(client);
+        await client.close();
+      }
+      if (profile) removeAntigravitySessionFiles(profile.geminiHome, sessionId);
       fs.rmSync(cwd, { recursive: true, force: true });
     }
   }
