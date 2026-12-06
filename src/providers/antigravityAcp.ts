@@ -523,8 +523,8 @@ export function antigravityProfileSettings(auth: AntigravityAuthConfig, security
     base.agentMode = "";
     base.toolPermission = "strict";
     base.permissions = {
-      deny: ["command(*)", "unsandboxed(*)", "execute_url(*)"],
-      ask: ["read_file(*)", "write_file(*)", "read_url(*)", "mcp(*)"],
+      deny: ["command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)"],
+      ask: ["read_file(*)", "write_file(*)", "mcp(*)"],
     };
   }
   return `${JSON.stringify(base, null, 2)}\n`;
@@ -826,7 +826,8 @@ function isWebSearchRequest(toolCall: AcpToolCallInfo): boolean {
 /**
  * Shared-mode permission policy for Antigravity ACP `session/request_permission` callbacks.
  * Mirrors Claude/Copilot shared policies: workspace-only non-sensitive file access, host MCP
- * servers only, web fetch/search allowed, shell/subagents/browser/questions denied.
+ * servers only (including the host public web reader), hosted web search allowed, while native
+ * URL fetches, recursive search, shell, subagents, browser, and interactive questions are denied.
  */
 export function antigravityPermissionDecision(
   workingDirectory: string,
@@ -865,7 +866,7 @@ export function antigravityPermissionDecision(
   }
 
   if (toolCall.kind === "fetch" || /\b(?:read_url_content|fetch_url)\b/.test(titleLower)) {
-    return { allow: true };
+    return deny("Direct provider URL fetches are disabled in shared sessions; use the host web reader tools instead.");
   }
   if (toolCall.kind === "search") {
     return isWebSearchRequest(toolCall)
