@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { normalizeProviderName, type ProviderName } from "../providers/types.js";
@@ -382,6 +383,7 @@ interface WorkspaceWaiter {
 
 const activeWorkspaceLeases = new Set<WorkspaceLease>();
 const pendingWorkspaceWaiters: WorkspaceWaiter[] = [];
+const workspaceLeaseContext = new AsyncLocalStorage<readonly WorkspaceLease[]>();
 
 function workspacesOverlap(left: string, right: string): boolean {
   return pathIsWithin(left, right) || pathIsWithin(right, left);
@@ -436,6 +438,10 @@ export async function withSharedWorkspaceLane<T>(
   if (!sharedSecurityEnabled(source)) return action();
   signal?.throwIfAborted();
   const directory = canonicalizeForPolicy(workingDirectory);
+  const heldLeases = workspaceLeaseContext.getStore() ?? [];
+  if (heldLeases.some((held) => held.lane === lane && pathIsWithin(held.directory, directory))) {
+    return action();
+  }
 
   const blockedByWaiter = pendingWorkspaceWaiters.some(
     (waiter) => waiter.lane !== lane && workspacesOverlap(waiter.directory, directory),
@@ -462,7 +468,7 @@ export async function withSharedWorkspaceLane<T>(
   }
 
   try {
-    return await action();
+    return await workspaceLeaseContext.run([...heldLeases, lease], action);
   } finally {
     activeWorkspaceLeases.delete(lease);
     drainWorkspaceWaiters();
