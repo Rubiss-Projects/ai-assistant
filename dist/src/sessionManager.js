@@ -135,7 +135,7 @@ export class SessionManager {
         const provider = this.providerFor(userId);
         const signal = options?.signal ? AbortSignal.any([options.signal, this.shutdownController.signal]) : this.shutdownController.signal;
         signal.throwIfAborted();
-        if (provider.name === "antigravity") {
+        if (provider.name === "antigravity" || provider.name === "codex") {
             return provider.sendMessage(userId, prompt, imagePaths, { ...options, signal });
         }
         const workingDirectory = (typeof provider.getSessionWorkingDir === "function" ? provider.getSessionWorkingDir(userId) : undefined) ??

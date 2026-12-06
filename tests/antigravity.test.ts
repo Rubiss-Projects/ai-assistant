@@ -681,4 +681,49 @@ test("shared workspace lane serializes Antigravity and other providers on overla
   releaseOther();
   await agyTurn;
   assert.deepEqual(events, ["other:start", "other:end", "antigravity:start"]);
+
+  // Nested same-lane acquisition must remain reentrant even when an opposite-lane waiter queues in between.
+  const nestedEvents: string[] = [];
+  let allowInner!: () => void;
+  let outerEntered!: () => void;
+  const outerReady = new Promise<void>((resolve) => {
+    outerEntered = resolve;
+  });
+  const outer = withSharedWorkspaceLane(
+    "other",
+    root,
+    async () => {
+      nestedEvents.push("outer:start");
+      outerEntered();
+      await new Promise<void>((resolve) => {
+        allowInner = resolve;
+      });
+      await withSharedWorkspaceLane(
+        "other",
+        child,
+        async () => {
+          nestedEvents.push("inner:run");
+        },
+        undefined,
+        env,
+      );
+      nestedEvents.push("outer:end");
+    },
+    undefined,
+    env,
+  );
+  await outerReady;
+  const queuedAgy = withSharedWorkspaceLane(
+    "antigravity",
+    root,
+    async () => {
+      nestedEvents.push("agy:run");
+    },
+    undefined,
+    env,
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  allowInner();
+  await Promise.all([outer, queuedAgy]);
+  assert.deepEqual(nestedEvents, ["outer:start", "inner:run", "outer:end", "agy:run"]);
 });
