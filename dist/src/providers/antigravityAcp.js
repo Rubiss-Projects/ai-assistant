@@ -666,13 +666,87 @@ function isWebSearchRequest(toolCall) {
     const hasLocalPath = Boolean(stringField(rawInput, RAW_INPUT_PATH_KEYS)) || (Array.isArray(toolCall.locations) && toolCall.locations.length > 0);
     return (title.includes("search_web") || title.includes("web_search") || title === "web search") && hasQuery && !hasLocalPath;
 }
+function pathHasSymlinkBetween(root, target) {
+    const absoluteRoot = path.resolve(root);
+    const absoluteTarget = path.resolve(target);
+    const relative = path.relative(absoluteRoot, absoluteTarget);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        return true;
+    }
+    let cursor = absoluteRoot;
+    for (const segment of relative.split(path.sep).filter(Boolean)) {
+        cursor = path.join(cursor, segment);
+        try {
+            if (fs.lstatSync(cursor).isSymbolicLink())
+                return true;
+        }
+        catch (error) {
+            if (error.code === "ENOENT")
+                return true;
+            return true;
+        }
+    }
+    return false;
+}
+/**
+ * Antigravity spills truncated tool output to
+ * `<acpDirectory>/brain/<sessionId>/.system_generated/steps/<digits>/output.txt` and instructs
+ * the model to inspect it with `read_file`. Permits read-only access strictly to the active
+ * session's own spilled step output files, with no symlinks or cross-session/token access.
+ */
+export function isActiveSessionStepOutputPath(candidate, sessionScope, requestSessionId) {
+    if (!sessionScope?.sessionId || !NATIVE_SESSION_ID.test(sessionScope.sessionId))
+        return false;
+    if (requestSessionId !== sessionScope.sessionId)
+        return false;
+    if (!path.isAbsolute(candidate))
+        return false;
+    const rawAcp = path.resolve(sessionScope.acpDirectory);
+    const canonicalAcp = canonicalizeForPolicy(rawAcp);
+    const rawStepsRoot = path.join(rawAcp, "brain", sessionScope.sessionId, ".system_generated", "steps");
+    const canonicalStepsRoot = path.join(canonicalAcp, "brain", sessionScope.sessionId, ".system_generated", "steps");
+    if (pathHasSymlinkBetween(canonicalAcp, canonicalStepsRoot))
+        return false;
+    const resolvedCandidate = path.resolve(candidate);
+    const pickRelative = (root) => {
+        const rel = path.relative(root, resolvedCandidate);
+        return rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) ? rel : undefined;
+    };
+    const relative = pickRelative(canonicalStepsRoot) ?? pickRelative(rawStepsRoot);
+    if (!relative)
+        return false;
+    const segments = relative.split(path.sep).filter(Boolean);
+    if (segments.length !== 2 || !/^\d+$/.test(segments[0]) || segments[1] !== "output.txt") {
+        return false;
+    }
+    const targetUnderCanonical = path.join(canonicalStepsRoot, segments[0], segments[1]);
+    if (pathHasSymlinkBetween(canonicalAcp, targetUnderCanonical))
+        return false;
+    let canonicalCandidate;
+    try {
+        if (!fs.lstatSync(targetUnderCanonical).isFile())
+            return false;
+        canonicalCandidate = fs.realpathSync.native(resolvedCandidate);
+    }
+    catch {
+        return false;
+    }
+    if (canonicalCandidate !== canonicalizeForPolicy(targetUnderCanonical))
+        return false;
+    if (!pathIsWithin(canonicalStepsRoot, canonicalCandidate))
+        return false;
+    // Re-check after canonicalization so a link swap during policy evaluation fails closed.
+    return !pathHasSymlinkBetween(canonicalAcp, targetUnderCanonical)
+        && canonicalizeForPolicy(targetUnderCanonical) === canonicalCandidate;
+}
 /**
  * Shared-mode permission policy for Antigravity ACP `session/request_permission` callbacks.
- * Mirrors Claude/Copilot shared policies: workspace-only non-sensitive file access, host MCP
- * servers only (including the host public web reader), hosted web search allowed, while native
- * URL fetches, recursive search, shell, subagents, browser, and interactive questions are denied.
+ * Mirrors Claude/Copilot shared policies: workspace-only non-sensitive file access (plus
+ * read-only access to the active session's own spilled step outputs), host MCP servers only
+ * (including the host public web reader), hosted web search allowed, while native URL fetches,
+ * recursive search, shell, subagents, browser, and interactive questions are denied.
  */
-export function antigravityPermissionDecision(workingDirectory, request, githubEnabled) {
+export function antigravityPermissionDecision(workingDirectory, request, githubEnabled, sessionScope) {
     const deny = (reason) => ({ allow: false, reason });
     const { toolCall } = request;
     const toolCallId = toolCall.toolCallId ?? "";
@@ -715,6 +789,10 @@ export function antigravityPermissionDecision(workingDirectory, request, githubE
         }
         const canonicalRoot = canonicalizeForPolicy(workingDirectory);
         for (const candidate of paths) {
+            if (toolCall.kind === "read" &&
+                isActiveSessionStepOutputPath(candidate, sessionScope, request.sessionId)) {
+                continue;
+            }
             if (!workspacePathIsAllowed(workingDirectory, candidate)) {
                 return deny("File operations are limited to non-sensitive files in the assigned workspace.");
             }
