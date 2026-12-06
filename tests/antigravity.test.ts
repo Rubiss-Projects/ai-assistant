@@ -597,4 +597,22 @@ process.exit(1);
   assert.doesNotThrow(() =>
     assertAntigravityWorkspaceSafeForSharedMode(subWorkspace, { AI_ASSISTANT_SECURITY_MODE: "unrestricted" }),
   );
+
+  // Repository .gemini/config.json personal_customization_dir redirects must also fail closed in shared mode.
+  const redirectRoot = tempDir(t, "ai-agy-redirect-root-");
+  const redirectSub = join(redirectRoot, "app");
+  mkdirSync(redirectSub, { recursive: true });
+  mkdirSync(join(redirectRoot, ".gemini"), { recursive: true });
+  writeFileSync(
+    join(redirectRoot, ".gemini", "config.json"),
+    JSON.stringify({ personal_customization_dir: "people/{user}" }),
+  );
+  assert.throws(
+    () =>
+      assertAntigravityWorkspaceSafeForSharedMode(redirectSub, {
+        AI_ASSISTANT_SECURITY_MODE: "shared",
+        AI_ASSISTANT_WORKSPACE_ROOT: redirectRoot,
+      }),
+    /customization redirect/i,
+  );
 });

@@ -210,6 +210,8 @@ const ANTIGRAVITY_EXECUTABLE_CUSTOMIZATION_NAMES = new Set([
     "mcp_config.json",
     "plugins.json",
     "skills.json",
+    "rules.json",
+    "agents.json",
     "plugin.json",
     "gemini-extension.json",
 ]);
@@ -277,11 +279,37 @@ function inspectCustomizationTree(rootDir, rejectAllSymlinks) {
     };
     walk(rootDir);
 }
+function inspectGeminiRedirectDirectory(geminiDir, inWorkspaceScope) {
+    const stats = fs.lstatSync(geminiDir);
+    if (stats.isSymbolicLink()) {
+        if (inWorkspaceScope) {
+            throw new Error(`Refusing to start Antigravity in shared mode: symlinked workspace .gemini directory detected at ${geminiDir}.`);
+        }
+        return;
+    }
+    if (!stats.isDirectory())
+        return;
+    let entries;
+    try {
+        entries = fs.readdirSync(geminiDir, { withFileTypes: true });
+    }
+    catch (error) {
+        if (inWorkspaceScope)
+            throw error;
+        return;
+    }
+    for (const entry of entries) {
+        if (entry.name.toLowerCase() === "config.json") {
+            throw new Error(`Refusing to start Antigravity in shared mode: repository customization redirect detected at ${path.join(geminiDir, entry.name)}. Remove .gemini/config.json before continuing.`);
+        }
+    }
+}
 /**
  * Antigravity discovers workspace hooks/plugins/MCP configs by walking from `cwd` up to the
- * repository root (`.agents`, `.agent`, `_agents`, `_agent`, `.antigravity`) and can execute
- * workspace `SessionStart` hooks before host permission callbacks run. In shared mode, fail
- * closed if any discoverable customization tree contains executable hooks, plugins, or MCP configs.
+ * repository root (`.agents`, `.agent`, `_agents`, `_agent`, `.antigravity`) and can follow
+ * `.gemini/config.json` `personal_customization_dir` redirects, executing workspace `SessionStart`
+ * hooks before host permission callbacks run. In shared mode, fail closed if any discoverable
+ * customization tree contains executable hooks, plugins, manifests, MCP configs, or redirects.
  */
 export function assertAntigravityWorkspaceSafeForSharedMode(workingDirectory, source = process.env) {
     if (configuredSecurityMode(source) !== "shared")
@@ -289,6 +317,8 @@ export function assertAntigravityWorkspaceSafeForSharedMode(workingDirectory, so
     const canonicalWorkingDir = canonicalizeForPolicy(workingDirectory);
     const workspaceRoot = configuredWorkspaceRoot(source);
     const canonicalWorkspaceRoot = workspaceRoot ? canonicalizeForPolicy(workspaceRoot) : undefined;
+    const home = source.HOME?.trim() || source.USERPROFILE?.trim() || os.homedir();
+    const canonicalHome = canonicalizeForPolicy(home);
     let cursor = canonicalWorkingDir;
     while (true) {
         const inWorkspaceScope = canonicalWorkspaceRoot
@@ -303,16 +333,18 @@ export function assertAntigravityWorkspaceSafeForSharedMode(workingDirectory, so
                 throw error;
             break;
         }
-        let hasGit = false;
+        const hasGit = entries.some((entry) => entry.name.toLowerCase() === ".git");
         for (const entry of entries) {
             const lower = entry.name.toLowerCase();
-            if (lower === ".git") {
-                hasGit = true;
+            if (lower === ".git")
                 continue;
-            }
             const entryPath = path.join(cursor, entry.name);
             if (ANTIGRAVITY_PLUGIN_MARKER_DIRS.has(lower) || lower === "gemini-extension.json") {
                 throw new Error(`Refusing to start Antigravity in shared mode: executable workspace plugin/extension detected at ${entryPath}.`);
+            }
+            if (lower === ".gemini" && (inWorkspaceScope || hasGit || cursor !== canonicalHome)) {
+                inspectGeminiRedirectDirectory(entryPath, inWorkspaceScope);
+                continue;
             }
             if (ANTIGRAVITY_CUSTOMIZATION_ROOT_DIRS.has(lower)) {
                 inspectCustomizationTree(entryPath, inWorkspaceScope);
