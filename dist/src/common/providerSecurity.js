@@ -210,16 +210,25 @@ const SENSITIVE_FILE_NAME_LIST = [
     ".npmrc",
     ".pypirc",
     "auth.json",
+    "gemini-extension.json",
 ];
 export const SENSITIVE_DIRECTORY_NAME_LIST = [
+    ".agent",
+    ".agents",
+    ".antigravity",
+    ".antigravity-plugin",
     ".aws",
     ".claude",
+    ".claude-plugin",
     ".codex",
     ".config",
     ".copilot",
     ".gemini",
+    ".gemini-plugin",
     ".opencode",
     ".ssh",
+    "_agent",
+    "_agents",
 ];
 const SENSITIVE_FILE_NAMES = new Set(SENSITIVE_FILE_NAME_LIST);
 const SENSITIVE_DIRECTORY_NAMES = new Set(SENSITIVE_DIRECTORY_NAME_LIST);
@@ -240,6 +249,8 @@ export const SENSITIVE_FILE_DENY_GLOBS = [
     "**/.*",
     "**/.*/**",
     ...AUTH_JSON_CASE_VARIANTS.flatMap((name) => [name, `**/${name}`]),
+    "gemini-extension.json",
+    "**/gemini-extension.json",
 ];
 export const SENSITIVE_DIRECTORY_DENY_GLOBS = SENSITIVE_DIRECTORY_NAME_LIST.flatMap((name) => [
     name,
@@ -303,6 +314,85 @@ export function resolveConfiguredWorkspace(requestedDirectory, source = process.
         throw new Error("Credential and provider state directories cannot be used as workspaces.");
     }
     return canonical;
+}
+const activeWorkspaceLeases = new Set();
+const pendingWorkspaceWaiters = [];
+function workspacesOverlap(left, right) {
+    return pathIsWithin(left, right) || pathIsWithin(right, left);
+}
+function hasConflictingActiveLease(lane, directory) {
+    for (const lease of activeWorkspaceLeases) {
+        if (lease.lane !== lane && workspacesOverlap(lease.directory, directory))
+            return true;
+    }
+    return false;
+}
+function drainWorkspaceWaiters() {
+    for (let i = 0; i < pendingWorkspaceWaiters.length;) {
+        const waiter = pendingWorkspaceWaiters[i];
+        if (hasConflictingActiveLease(waiter.lane, waiter.directory)) {
+            i += 1;
+            continue;
+        }
+        // Preserve FIFO fairness when an earlier conflicting waiter on an overlapping path is waiting.
+        const blockedByEarlier = pendingWorkspaceWaiters
+            .slice(0, i)
+            .some((earlier) => earlier.lane !== waiter.lane && workspacesOverlap(earlier.directory, waiter.directory));
+        if (blockedByEarlier) {
+            i += 1;
+            continue;
+        }
+        pendingWorkspaceWaiters.splice(i, 1);
+        if (waiter.signal && waiter.onAbort) {
+            waiter.signal.removeEventListener("abort", waiter.onAbort);
+        }
+        // Register the lease synchronously before waking so subsequent waiters see it immediately.
+        const lease = { lane: waiter.lane, directory: waiter.directory };
+        activeWorkspaceLeases.add(lease);
+        waiter.resolve(lease);
+    }
+}
+/**
+ * Coordinates shared-mode turns across Antigravity and other providers on overlapping
+ * workspace paths so a concurrent shell-capable provider cannot mutate workspace
+ * customization files between Antigravity's pre-flight scan and ACP session startup.
+ * Same-lane turns remain concurrent; unrestricted mode runs without coordination.
+ */
+export async function withSharedWorkspaceLane(lane, workingDirectory, action, signal, source = process.env) {
+    if (!sharedSecurityEnabled(source))
+        return action();
+    signal?.throwIfAborted();
+    const directory = canonicalizeForPolicy(workingDirectory);
+    const blockedByWaiter = pendingWorkspaceWaiters.some((waiter) => waiter.lane !== lane && workspacesOverlap(waiter.directory, directory));
+    let lease;
+    if (hasConflictingActiveLease(lane, directory) || blockedByWaiter) {
+        lease = await new Promise((resolve, reject) => {
+            const waiter = { lane, directory, signal, resolve, reject };
+            if (signal) {
+                const onAbort = () => {
+                    const index = pendingWorkspaceWaiters.indexOf(waiter);
+                    if (index !== -1)
+                        pendingWorkspaceWaiters.splice(index, 1);
+                    reject(signal.reason ?? new Error("Operation aborted while waiting for workspace lock."));
+                    drainWorkspaceWaiters();
+                };
+                waiter.onAbort = onAbort;
+                signal.addEventListener("abort", onAbort, { once: true });
+            }
+            pendingWorkspaceWaiters.push(waiter);
+        });
+    }
+    else {
+        lease = { lane, directory };
+        activeWorkspaceLeases.add(lease);
+    }
+    try {
+        return await action();
+    }
+    finally {
+        activeWorkspaceLeases.delete(lease);
+        drainWorkspaceWaiters();
+    }
 }
 export const EXTERNAL_WRITE_BOUNDARY_INSTRUCTIONS = [
     "External side effects are disabled for this shared Discord session.",

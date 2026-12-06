@@ -14,6 +14,7 @@ import {
   configuredSecurityMode,
   ensureProviderWorkingDirectory,
   resolveConfiguredWorkspace,
+  withSharedWorkspaceLane,
 } from "../common/providerSecurity.js";
 import {
   AntigravityAcpClient,
@@ -352,6 +353,29 @@ export class AntigravityProvider implements Provider {
   }
 
   private async executeAcpTurn(
+    promptText: string,
+    params: {
+      workingDirectory: string;
+      model: string;
+      effort: AntigravityEffort;
+      systemPrompt: string;
+      mcpServers: readonly AcpMcpServerSpec[];
+      attachments: readonly SendAttachment[];
+      githubEnabled: boolean;
+      resume?: string;
+    },
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<AntigravityTurnResult> {
+    return withSharedWorkspaceLane(
+      "antigravity",
+      params.workingDirectory,
+      () => this.executeAcpTurnInLane(promptText, params, timeoutMs, signal),
+      signal,
+    );
+  }
+
+  private async executeAcpTurnInLane(
     promptText: string,
     params: {
       workingDirectory: string;

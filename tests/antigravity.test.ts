@@ -21,7 +21,12 @@ import {
   type AcpPermissionRequest,
 } from "../src/providers/antigravityAcp.js";
 import { RunTimeoutError, UnsupportedError } from "../src/providers/types.js";
-import { providerChildEnvironment } from "../src/common/providerSecurity.js";
+import {
+  providerChildEnvironment,
+  withSharedWorkspaceLane,
+  workspacePathIsAllowed,
+} from "../src/common/providerSecurity.js";
+import { codexFilesystemPermissionOverride } from "../src/providers/codex.js";
 
 function tempDir(t: test.TestContext, prefix = "ai-agy-"): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -80,7 +85,12 @@ test("shared Antigravity permission policy scopes files to the workspace and all
   assert.equal(decide({ kind: "edit", rawInput: { TargetFile: "_agents/plugins.json" } }), false);
   assert.equal(decide({ kind: "move", rawInput: { oldPath: "src/app.ts", newPath: ".agents/hooks.json" } }), false);
   assert.equal(decide({ kind: "delete", rawInput: { path: ".agents/rules/AGENTS.md" } }), false);
-  assert.equal(decide({ kind: "read", locations: [{ path: join(root, ".agents", "skills", "demo", "SKILL.md") }] }), true);
+  assert.equal(decide({ kind: "read", locations: [{ path: join(root, ".agents", "skills", "demo", "SKILL.md") }] }), false);
+  assert.equal(workspacePathIsAllowed(root, "_agents/hooks.json"), false);
+  assert.equal(workspacePathIsAllowed(root, "_agent/mcp_config.json"), false);
+  assert.equal(workspacePathIsAllowed(root, "gemini-extension.json"), false);
+  assert.match(codexFilesystemPermissionOverride(), /"_agents"="deny"/);
+  assert.match(codexFilesystemPermissionOverride(), /"_agent"="deny"/);
   assert.equal(isAntigravityCustomizationPath(".agents/hooks.json"), true);
   assert.equal(isAntigravityCustomizationPath("src/app.ts"), false);
   assert.equal(decide({ kind: "read", locations: [{ path: join(root, ".gemini", "antigravity-acp", "antigravity-oauth-token") }] }), false);
@@ -617,4 +627,58 @@ process.exit(1);
       }),
     /customization redirect/i,
   );
+});
+
+test("shared workspace lane serializes Antigravity and other providers on overlapping paths", async (t) => {
+  const root = tempDir(t, "ai-agy-lane-root-");
+  const child = join(root, "sub");
+  mkdirSync(child, { recursive: true });
+  const env = { AI_ASSISTANT_SECURITY_MODE: "shared", AI_ASSISTANT_WORKSPACE_ROOT: root };
+  const events: string[] = [];
+
+  let releaseOther!: () => void;
+  const otherEntered = new Promise<void>((resolve) => {
+    const first = withSharedWorkspaceLane(
+      "other",
+      root,
+      async () => {
+        events.push("other:start");
+        resolve();
+        await new Promise<void>((done) => {
+          releaseOther = done;
+        });
+        events.push("other:end");
+      },
+      undefined,
+      env,
+    );
+    t.after(() => first.catch(() => {}));
+  });
+
+  await otherEntered;
+  let agyStarted = false;
+  const agyTurn = withSharedWorkspaceLane(
+    "antigravity",
+    child,
+    async () => {
+      agyStarted = true;
+      events.push("antigravity:start");
+    },
+    undefined,
+    env,
+  );
+
+  // Give the event loop a tick; Antigravity must remain blocked while the overlapping Codex/other lane is active.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(agyStarted, false);
+
+  // Abortable waiter must reject cleanly without blocking the queue.
+  const abortController = new AbortController();
+  const abortedWaiter = withSharedWorkspaceLane("antigravity", root, async () => {}, abortController.signal, env);
+  abortController.abort(new Error("cancelled"));
+  await assert.rejects(() => abortedWaiter, /cancelled/);
+
+  releaseOther();
+  await agyTurn;
+  assert.deepEqual(events, ["other:start", "other:end", "antigravity:start"]);
 });

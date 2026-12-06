@@ -3,6 +3,7 @@ import { ProviderStore } from "./common/providerStore.js";
 import { SessionStore } from "./common/sessionStore.js";
 import { join } from "node:path";
 import { createProvider, isValidProviderName } from "./providers/index.js";
+import { defaultProviderWorkingDirectory, withSharedWorkspaceLane } from "./common/providerSecurity.js";
 import { PROVIDERS, normalizeProviderName, isUnsupported, RunTimeoutError, UnsupportedError, type Provider } from "./providers/types.js";
 import type {
   AgentInfo,
@@ -157,7 +158,18 @@ export class SessionManager {
     const provider = this.providerFor(userId);
     const signal = options?.signal ? AbortSignal.any([options.signal, this.shutdownController.signal]) : this.shutdownController.signal;
     signal.throwIfAborted();
-    return provider.sendMessage(userId, prompt, imagePaths, { ...options, signal });
+    if (provider.name === "antigravity") {
+      return provider.sendMessage(userId, prompt, imagePaths, { ...options, signal });
+    }
+    const workingDirectory =
+      (typeof provider.getSessionWorkingDir === "function" ? provider.getSessionWorkingDir(userId) : undefined) ??
+      defaultProviderWorkingDirectory();
+    return withSharedWorkspaceLane(
+      "other",
+      workingDirectory,
+      () => provider.sendMessage(userId, prompt, imagePaths, { ...options, signal }),
+      signal,
+    );
   }
 
   async evaluateParticipation(key: string, prompt: string): Promise<string> {

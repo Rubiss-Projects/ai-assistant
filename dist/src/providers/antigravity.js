@@ -9,7 +9,7 @@ import { ArtifactToolSessions, artifactInputPrompt } from "../common/artifactToo
 import { RulesetToolSessions, rulesetToolPrompt } from "../common/rulesetToolBridge.js";
 import { GitHubContributionSessions, githubContributionPrompt } from "../common/githubContributionToolBridge.js";
 import { configuredMilliseconds, providerTimeout, startProgressUpdates } from "../common/runLifecycle.js";
-import { configuredSecurityMode, ensureProviderWorkingDirectory, resolveConfiguredWorkspace, } from "../common/providerSecurity.js";
+import { configuredSecurityMode, ensureProviderWorkingDirectory, resolveConfiguredWorkspace, withSharedWorkspaceLane, } from "../common/providerSecurity.js";
 import { AntigravityAcpClient, antigravityAppendsSystemPrompt, antigravityAuthConfigIssue, antigravityEnvironment, antigravityPermissionDecision, assertAntigravityWorkspaceSafeForSharedMode, configuredAntigravityAuth, extractAntigravityModelOptions, extractAntigravityThinkingConfig, flattenSelectOptionItems, isAntigravityMissingOrBrokenSessionError, isAntigravitySignInRequiredError, normalizeAcpConfigOptions, prepareAntigravityProfile, readAntigravityLastStepIndex, readAntigravityTranscriptHistory, readAntigravityTurnFailure, removeAntigravitySessionFiles, resolveAntigravityBinary, resolveAntigravityHome, selectAntigravityPermissionResponse, } from "./antigravityAcp.js";
 import { RunTimeoutError, UnsupportedError, } from "./types.js";
 function readPackageVersion() {
@@ -244,6 +244,9 @@ export class AntigravityProvider {
         }
     }
     async executeAcpTurn(promptText, params, timeoutMs, signal) {
+        return withSharedWorkspaceLane("antigravity", params.workingDirectory, () => this.executeAcpTurnInLane(promptText, params, timeoutMs, signal), signal);
+    }
+    async executeAcpTurnInLane(promptText, params, timeoutMs, signal) {
         signal?.throwIfAborted();
         const auth = configuredAntigravityAuth();
         const configIssue = antigravityAuthConfigIssue(auth);
