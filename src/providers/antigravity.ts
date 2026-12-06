@@ -446,7 +446,7 @@ export class AntigravityProvider implements Provider {
       await this.applyModelAndEffort(client, sessionId, setup, params.model, params.effort, () => latestConfigOptions);
 
       const finalText =
-        !params.resume && params.systemPrompt && !antigravityAppendsSystemPrompt(init)
+        params.systemPrompt && !antigravityAppendsSystemPrompt(init)
           ? `${params.systemPrompt}\n\n${promptText}`
           : promptText;
       const blocks = buildPromptBlocks(

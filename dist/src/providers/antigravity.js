@@ -319,7 +319,7 @@ export class AntigravityProvider {
             }
             await client.setMode(sessionId, "default");
             await this.applyModelAndEffort(client, sessionId, setup, params.model, params.effort, () => latestConfigOptions);
-            const finalText = !params.resume && params.systemPrompt && !antigravityAppendsSystemPrompt(init)
+            const finalText = params.systemPrompt && !antigravityAppendsSystemPrompt(init)
                 ? `${params.systemPrompt}\n\n${promptText}`
                 : promptText;
             const blocks = buildPromptBlocks(finalText, params.attachments, init.agentCapabilities?.promptCapabilities?.image === true);
