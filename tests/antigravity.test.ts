@@ -770,3 +770,150 @@ rl.on("line", (line) => {
   const raw = await provider.evaluateParticipation("classify this", { effort: "low", timeoutMs: 5_000 });
   assert.equal(raw, '{"participate":false}');
 });
+
+test("shared Antigravity permits read-only access to the active session's spilled step outputs and explains policy-blocked turns", async (t) => {
+  const workspace = tempDir(t, "ai-agy-spill-ws-");
+  const agyHome = tempDir(t, "ai-agy-spill-home-");
+  const acpDir = join(agyHome, "antigravity-acp");
+  const activeSessionId = "sess-active-1234";
+  const otherSessionId = "sess-other-5678";
+
+  const stepOutput = join(acpDir, "brain", activeSessionId, ".system_generated", "steps", "19", "output.txt");
+  const otherStepOutput = join(acpDir, "brain", otherSessionId, ".system_generated", "steps", "19", "output.txt");
+  const logFile = join(acpDir, "brain", activeSessionId, ".system_generated", "logs", "transcript.jsonl");
+  const tokenFile = join(acpDir, "antigravity-oauth-token");
+  const symlinkStepDir = join(acpDir, "brain", activeSessionId, ".system_generated", "steps", "20");
+  const symlinkOutput = join(symlinkStepDir, "output.txt");
+
+  mkdirSync(join(acpDir, "brain", activeSessionId, ".system_generated", "steps", "19"), { recursive: true });
+  mkdirSync(join(acpDir, "brain", otherSessionId, ".system_generated", "steps", "19"), { recursive: true });
+  mkdirSync(join(acpDir, "brain", activeSessionId, ".system_generated", "logs"), { recursive: true });
+  mkdirSync(symlinkStepDir, { recursive: true });
+  writeFileSync(stepOutput, "spilled tool output\n");
+  writeFileSync(otherStepOutput, "other user's output\n");
+  writeFileSync(logFile, "{}\n");
+  writeFileSync(tokenFile, "secret-token\n");
+  symlinkSync(tokenFile, symlinkOutput);
+
+  const scope = { acpDirectory: acpDir, sessionId: activeSessionId };
+  const decide = (kind: AcpPermissionRequest["toolCall"]["kind"], targetPath: string, reqSessionId = activeSessionId) =>
+    antigravityPermissionDecision(
+      workspace,
+      {
+        sessionId: reqSessionId,
+        toolCall: { kind, rawInput: { Path: targetPath } },
+        options: [
+          { optionId: "allow-1", name: "Allow", kind: "allow_once" },
+          { optionId: "deny-1", name: "Deny", kind: "reject_once" },
+        ],
+      },
+      false,
+      scope,
+    ).allow;
+
+  // Read of the active session's own spilled step output is allowed.
+  assert.equal(decide("read", stepOutput), true);
+  // Mutations, other sessions, logs, OAuth tokens, and symlinks remain strictly denied.
+  assert.equal(decide("edit", stepOutput), false);
+  assert.equal(decide("delete", stepOutput), false);
+  assert.equal(decide("read", otherStepOutput), false);
+  assert.equal(decide("read", stepOutput, otherSessionId), false);
+  assert.equal(decide("read", logFile), false);
+  assert.equal(decide("read", tokenFile), false);
+  assert.equal(decide("read", symlinkOutput), false);
+
+  // End-to-end check: reading own spilled output succeeds, while a denied action that ends with empty output explains why.
+  const binDir = tempDir(t, "ai-agy-spill-bin-");
+  const mockBinary = writeMockAcpBinary(
+    binDir,
+    `
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const pendingPerms = new Map();
+let nextReqId = 100;
+const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const cb = pendingPerms.get(msg.id);
+    if (cb) {
+      pendingPerms.delete(msg.id);
+      cb(msg.result);
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { version: "1.5.25" }, agentCapabilities: {} } });
+  } else if (msg.method === "authenticate" || msg.method === "session/set_mode" || msg.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: ${JSON.stringify(activeSessionId)} } });
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params.prompt.find((b) => b.type === "text")?.text ?? "";
+    const reqId = nextReqId++;
+    if (text.includes("READ_SPILL")) {
+      pendingPerms.set(reqId, (res) => {
+        const allowed = res?.outcome?.optionId === "allow-1";
+        if (allowed) {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SPILL_ALLOWED" } } } });
+        }
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      });
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "session/request_permission",
+        params: {
+          sessionId: msg.params.sessionId,
+          toolCall: { kind: "read", title: "Read output.txt?", rawInput: { Path: ${JSON.stringify(stepOutput)} } },
+          options: [
+            { optionId: "allow-1", name: "Allow", kind: "allow_once" },
+            { optionId: "deny-1", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+    } else {
+      pendingPerms.set(reqId, () => {
+        // Simulate Antigravity halting the turn with empty output after reject_once.
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      });
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "session/request_permission",
+        params: {
+          sessionId: msg.params.sessionId,
+          toolCall: { kind: "execute", title: "Run run_command?", rawInput: { CommandLine: "id" } },
+          options: [
+            { optionId: "allow-1", name: "Allow", kind: "allow_once" },
+            { optionId: "deny-1", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+    }
+  }
+});
+`,
+  );
+
+  withEnv(t, {
+    AI_ASSISTANT_SECURITY_MODE: "shared",
+    AI_ASSISTANT_WORKSPACE_ROOT: workspace,
+    ANTIGRAVITY_HOME: agyHome,
+    ANTIGRAVITY_EXECUTABLE_PATH: mockBinary,
+    ANTIGRAVITY_TIMEOUT_MS: "5000",
+  });
+
+  const provider = new AntigravityProvider(new SessionStore("antigravity", join(binDir, "sessions.json")));
+  t.after(() => provider.shutdown());
+
+  const spillResp = await provider.sendMessage("spill-user-1", "READ_SPILL");
+  assert.equal(spillResp.content, "SPILL_ALLOWED");
+
+  const blockedResp = await provider.sendMessage("spill-user-2", "TRY_SHELL");
+  assert.match(blockedResp.content, /blocked by shared-mode security policy/i);
+  assert.match(blockedResp.content, /Arbitrary shell execution is disabled/i);
+});

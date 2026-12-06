@@ -260,6 +260,7 @@ export class AntigravityProvider {
         let sessionId = params.resume;
         let outputText = "";
         let latestConfigOptions = [];
+        let lastDeniedReason;
         const client = new AntigravityAcpClient({
             binary,
             profile,
@@ -271,7 +272,11 @@ export class AntigravityProvider {
                 if (securityMode === "unrestricted") {
                     return selectAntigravityPermissionResponse(request, true);
                 }
-                const decision = antigravityPermissionDecision(params.workingDirectory, request, params.githubEnabled);
+                const decision = antigravityPermissionDecision(params.workingDirectory, request, params.githubEnabled, { acpDirectory: profile.acpDirectory, sessionId });
+                if (!decision.allow) {
+                    lastDeniedReason = decision.reason ?? "This capability is not enabled for shared sessions.";
+                    console.warn(`[AntigravityProvider] Denied shared-mode permission (${request.toolCall.kind ?? "unknown"} / ${request.toolCall.title ?? "untitled"}): ${lastDeniedReason}`);
+                }
                 return selectAntigravityPermissionResponse(request, decision.allow);
             },
             onSessionUpdate: (notification) => {
@@ -335,7 +340,14 @@ export class AntigravityProvider {
             const turnFailure = readAntigravityTurnFailure(profile.geminiHome, sessionId, startStepIndex, promptResult.stopReason);
             if (turnFailure)
                 throw turnFailure;
-            return { sessionId, text: outputText.trim() };
+            const text = outputText.trim();
+            if (!text && lastDeniedReason) {
+                return {
+                    sessionId,
+                    text: `Stopped because a requested action was blocked by shared-mode security policy: ${lastDeniedReason}`,
+                };
+            }
+            return { sessionId, text };
         };
         const running = runWork();
         running.catch(() => { });
