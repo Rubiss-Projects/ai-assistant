@@ -82,7 +82,7 @@ test("shared Antigravity permission policy scopes files to the workspace and all
   assert.equal(decide({ kind: "fetch", title: "Run read_url_content?" }), true);
   assert.equal(decide({ kind: "search", title: "Run search_web?", rawInput: { query: "weather" } }), true);
   assert.equal(decide({ kind: "search", title: "Run grep_search?", rawInput: { SearchPath: "/etc" } }), false);
-  assert.equal(decide({ kind: "search", title: "Run grep_search?", rawInput: { SearchPath: root } }), true);
+  assert.equal(decide({ kind: "search", title: "Run grep_search?", rawInput: { SearchPath: root } }), false);
 
   assert.equal(decide({ kind: "other", title: "Run mcp_artifact_tools_attach_file?" }), true);
   assert.equal(decide({ kind: "other", title: "Run mcp_ruleset_tools_list_rulesets?" }), true);
@@ -458,4 +458,82 @@ test("readAntigravityTurnFailure detects SQLite error steps including broken thi
   const brokenErr = readAntigravityTurnFailure(agyHome, sessionId, 1, "end_turn");
   assert.ok(brokenErr instanceof AntigravityBrokenSessionError);
   assert.equal(existsSync(dbPath), true);
+});
+
+test("AntigravityProvider handles child stdin EPIPE cleanly and refreshes fallback instructions on resume", async (t) => {
+  const workspace = tempDir(t, "ai-agy-edge-ws-");
+  const agyHome = tempDir(t, "ai-agy-edge-home-");
+  const binDir = tempDir(t, "ai-agy-edge-bin-");
+
+  const crashBinary = writeMockAcpBinary(
+    binDir,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.25" }, agentCapabilities: {} },
+    }) + "\\n");
+    process.exit(0);
+  }
+});
+`,
+  );
+
+  withEnv(t, {
+    AI_ASSISTANT_SECURITY_MODE: "shared",
+    AI_ASSISTANT_WORKSPACE_ROOT: workspace,
+    ANTIGRAVITY_HOME: agyHome,
+    ANTIGRAVITY_EXECUTABLE_PATH: crashBinary,
+    ANTIGRAVITY_TIMEOUT_MS: "5000",
+  });
+
+  const store = new SessionStore("antigravity", join(binDir, "sessions.json"));
+  const provider = new AntigravityProvider(store);
+  t.after(() => provider.shutdown());
+
+  // Large prompt write racing with early child exit must reject instead of throwing uncaught EPIPE.
+  await assert.rejects(() => provider.sendMessage("epipe-user", "x".repeat(256_000)));
+
+  // Fallback system instructions must refresh on resumed turns when systemPrompt.append is not advertised.
+  const fallbackDir = tempDir(t, "ai-agy-fallback-bin-");
+  const fallbackBinary = writeMockAcpBinary(
+    fallbackDir,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { version: "1.5.25" }, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+  } else if (msg.method === "authenticate" || msg.method === "session/set_mode") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-fallback-1" } });
+  } else if (msg.method === "session/resume") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params.prompt.find((b) => b.type === "text")?.text ?? "";
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+  );
+
+  process.env.ANTIGRAVITY_EXECUTABLE_PATH = fallbackBinary;
+  process.env.AI_ASSISTANT_SYSTEM_PROMPT = "RULE_ALPHA";
+  const first = await provider.sendMessage("fallback-user", "turn 1");
+  assert.match(first.content, /RULE_ALPHA/);
+
+  process.env.AI_ASSISTANT_SYSTEM_PROMPT = "RULE_BETA";
+  const second = await provider.sendMessage("fallback-user", "turn 2");
+  assert.match(second.content, /RULE_BETA/);
 });

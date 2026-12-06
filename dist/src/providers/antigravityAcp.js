@@ -523,14 +523,15 @@ export function antigravityPermissionDecision(workingDirectory, request, githubE
     if (toolCall.kind === "fetch" || /\b(?:read_url_content|fetch_url)\b/.test(titleLower)) {
         return { allow: true };
     }
-    if (toolCall.kind === "search" && isWebSearchRequest(toolCall)) {
-        return { allow: true };
+    if (toolCall.kind === "search") {
+        return isWebSearchRequest(toolCall)
+            ? { allow: true }
+            : deny("Recursive workspace search is disabled for shared sessions because it cannot enforce per-file secret exclusions.");
     }
     if (toolCall.kind === "read" ||
         toolCall.kind === "edit" ||
         toolCall.kind === "delete" ||
-        toolCall.kind === "move" ||
-        toolCall.kind === "search") {
+        toolCall.kind === "move") {
         const paths = collectToolCallPaths(toolCall);
         if (paths === "unknown" || paths.length === 0) {
             return deny("File operations must name checkable paths within the assigned workspace.");
@@ -711,6 +712,7 @@ export class AntigravityAcpClient {
         });
         this.child.stdout.on("data", (chunk) => this.handleStdout(chunk));
         this.child.stderr.on("data", (chunk) => this.handleStderr(chunk));
+        this.child.stdin.on("error", (err) => this.failAll(err));
         this.child.on("error", (err) => this.failAll(err));
         this.child.on("close", (code, signal) => {
             this.closed = true;
@@ -825,7 +827,12 @@ export class AntigravityAcpClient {
     writeMessage(payload) {
         if (this.closed || this.child.stdin.destroyed)
             return;
-        this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+        try {
+            this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+        }
+        catch (error) {
+            this.failAll(error instanceof Error ? error : new Error(String(error)));
+        }
     }
     terminateWith(error) {
         if (!this.terminationError)
