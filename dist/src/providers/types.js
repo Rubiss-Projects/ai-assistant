@@ -1,4 +1,4 @@
-export const PROVIDERS = ["copilot", "codex", "opencode", "claude"];
+export const PROVIDERS = ["copilot", "codex", "opencode", "claude", "antigravity"];
 /** Normalizes a configured provider name; blank or unset selects Codex. */
 export function normalizeProviderName(value) {
     return value?.trim().toLowerCase() || "codex";

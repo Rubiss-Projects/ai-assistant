@@ -33,6 +33,9 @@ jobs:
       - name: Verify bundled Claude Code runtime starts
         run: |
           docker run --rm --entrypoint node -e AI_ASSISTANT_SECURITY_MODE=shared -e AI_ASSISTANT_WORKSPACE_ROOT=/data/workspaces ai-assistant-runtime-test --input-type=module -e "import { ClaudeProvider } from '/app/dist/src/providers/claude.js'; const status = await new ClaudeProvider().getStatus(); console.log(JSON.stringify(status)); if (!/^Claude Code \d/.test(status.status.version ?? '')) process.exit(1);"
+      - name: Verify bundled Antigravity ACP runtime starts
+        run: |
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /data:rw,nosuid,nodev,size=64m,uid=10001,gid=10001 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001 --entrypoint node -e AI_ASSISTANT_SECURITY_MODE=shared -e AI_ASSISTANT_WORKSPACE_ROOT=/data/workspaces ai-assistant-runtime-test --input-type=module -e "import { AntigravityProvider } from '/app/dist/src/providers/antigravity.js'; const status = await new AntigravityProvider().getStatus(); console.log(JSON.stringify(status)); if (!/^Antigravity \d+\.\d+\.\d+/.test(status.status.version ?? '')) process.exit(1);"
       - name: Verify shared-mode Codex runtime bundle
         run: |
           docker run --rm --entrypoint /bin/sh ai-assistant-runtime-test -c 'test -x /usr/local/lib/codex/bin/codex && test -x /usr/local/lib/codex/codex-resources/bwrap && test -x /usr/local/lib/codex/bin/codex-code-mode-host && test -x /usr/local/lib/codex/codex-path/rg && /usr/local/lib/codex/bin/codex --version'

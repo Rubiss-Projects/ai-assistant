@@ -25,9 +25,14 @@ RUN node -e "const fs=require('fs');const path=require('path');const arch=proces
 
 FROM node:22-bookworm-slim AS runtime
 
+ARG TARGETARCH
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG OPENCODE_VERSION=2.0.31
+ARG ANTIGRAVITY_AMD64_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz
+ARG ANTIGRAVITY_AMD64_SHA512=b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a
+ARG ANTIGRAVITY_ARM64_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-arm/cli_linux_arm64.tar.gz
+ARG ANTIGRAVITY_ARM64_SHA512=dc0b974affde9623b159eec34d72fd48f0d220538a7fa60c68ff78615e65b732a3e02069f0c46c3c7d25493a19f9a6da6fe60dd71d35dc3eb1dc5718b747d446
 LABEL org.opencontainers.image.title="AI Assistant" \
       org.opencontainers.image.description="Sandboxed Discord AI assistant" \
       org.opencontainers.image.source="https://github.com/Rubiss-Projects/ai-assistant" \
@@ -40,6 +45,17 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && npm install --global "@opencode/cli@${OPENCODE_VERSION}" \
     && npm cache clean --force \
+    && case "${TARGETARCH}" in \
+         amd64) agy_url="${ANTIGRAVITY_AMD64_URL}"; agy_sha="${ANTIGRAVITY_AMD64_SHA512}" ;; \
+         arm64) agy_url="${ANTIGRAVITY_ARM64_URL}"; agy_sha="${ANTIGRAVITY_ARM64_SHA512}" ;; \
+         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "$agy_url" -o /tmp/antigravity.tar.gz \
+    && printf '%s  /tmp/antigravity.tar.gz\n' "$agy_sha" | sha512sum -c - \
+    && test "$(tar -tzf /tmp/antigravity.tar.gz)" = "antigravity" \
+    && tar -xOzf /tmp/antigravity.tar.gz antigravity > /usr/local/bin/antigravity \
+    && chmod 0555 /usr/local/bin/antigravity \
+    && rm -f /tmp/antigravity.tar.gz \
     && groupadd --gid 10001 assistant \
     && useradd --uid 10001 --gid assistant --home-dir /data --create-home assistant \
     && install -d -o 10001 -g 10001 -m 0700 /review-control
@@ -58,7 +74,8 @@ ENV NODE_ENV=production \
     AI_ASSISTANT_CONFIG_DIR=/data \
     AI_ASSISTANT_CODEX_TMPDIR=/data/codex-tmp \
     PATH=/usr/local/lib/codex/bin:/app/node_modules/.bin:/usr/local/bin:/usr/bin:/bin \
-    CODEX_EXECUTABLE_PATH=/usr/local/lib/codex/bin/codex
+    CODEX_EXECUTABLE_PATH=/usr/local/lib/codex/bin/codex \
+    ANTIGRAVITY_EXECUTABLE_PATH=/usr/local/bin/antigravity
 
 USER 10001:10001
 WORKDIR /data

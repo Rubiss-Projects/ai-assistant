@@ -47,8 +47,8 @@ async function setup() {
     const token = await promptVar(rl, "Discord Bot Token", "DISCORD_TOKEN", existing, true);
     const appId = await promptVar(rl, "Discord Application ID", "DISCORD_APP_ID", existing, true);
     const guildId = await promptVar(rl, "Discord Guild ID (for slash command registration)", "DISCORD_GUILD_ID", existing, true);
-    const provider = await promptVar(rl, "AI provider (copilot | codex | opencode | claude)", "PROVIDER", existing, false) || "codex";
-    const validProviders = ["copilot", "codex", "opencode", "claude"];
+    const provider = await promptVar(rl, "AI provider (copilot | codex | opencode | claude | antigravity)", "PROVIDER", existing, false) || "codex";
+    const validProviders = ["copilot", "codex", "opencode", "claude", "antigravity"];
     if (!validProviders.includes(provider)) {
         console.error(`\n❌ Invalid provider "${provider}". Choose one of: ${validProviders.join(", ")}.`);
         rl.close();
@@ -135,6 +135,17 @@ async function setup() {
             lines.push(`CLAUDE_MODEL=${claudeModel}`);
         if (claudeTimeout)
             lines.push(`CLAUDE_TIMEOUT_MS=${claudeTimeout}`);
+    }
+    else if (provider === "antigravity") {
+        const agyModel = await promptVar(rl, "Default Antigravity model (e.g. gemini-4-neon)", "ANTIGRAVITY_MODEL", existing, false);
+        const agyEffort = await promptVar(rl, "Default Antigravity reasoning effort (low | medium | high | xhigh)", "ANTIGRAVITY_REASONING_EFFORT", existing, false);
+        const agyTimeout = await promptVar(rl, "Antigravity hard timeout in ms (default 3600000)", "ANTIGRAVITY_TIMEOUT_MS", existing, false);
+        if (agyModel)
+            lines.push(`ANTIGRAVITY_MODEL=${agyModel}`);
+        if (agyEffort)
+            lines.push(`ANTIGRAVITY_REASONING_EFFORT=${agyEffort}`);
+        if (agyTimeout)
+            lines.push(`ANTIGRAVITY_TIMEOUT_MS=${agyTimeout}`);
     }
     else {
         const copilotTimeout = await promptVar(rl, "Copilot hard timeout in ms (default 3600000)", "COPILOT_TIMEOUT_MS", existing, false);

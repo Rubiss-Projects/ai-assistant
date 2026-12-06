@@ -140,6 +140,16 @@ const PROVIDER_ENVIRONMENT_KEYS: Record<ProviderName, readonly string[]> = {
     "XDG_STATE_HOME",
     ...OPENCODE_API_KEY_ENVIRONMENT_KEYS,
   ],
+  antigravity: [
+    "ANTIGRAVITY_HOME",
+    "ANTIGRAVITY_EXECUTABLE_PATH",
+    "ANTIGRAVITY_AUTH_METHOD",
+    "ANTIGRAVITY_GCP_PROJECT",
+    "ANTIGRAVITY_GCP_LOCATION",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "SSH_CONNECTION",
+  ],
 };
 
 /** Shared mode uses an allowlist; unrestricted mode preserves legacy inheritance. */
@@ -242,6 +252,7 @@ export const SENSITIVE_DIRECTORY_NAME_LIST = [
   ".codex",
   ".config",
   ".copilot",
+  ".gemini",
   ".opencode",
   ".ssh",
 ] as const;
