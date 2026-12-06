@@ -16,7 +16,7 @@ import { GitHubContributionSessions, githubContributionPrompt } from "../common/
 import { codexHostMcpOverride, codexHostMcpOverrides } from "../common/hostMcpConfig.js";
 import { UserVisibleError } from "../common/userVisibleError.js";
 import { configuredMilliseconds, providerTimeout, startProgressUpdates } from "../common/runLifecycle.js";
-import { CODEX_WEB_SEARCH_MODES, configuredSecurityMode, configuredSitesEnabled, configuredCodexWebSearchMode, ensureProviderWorkingDirectory, providerChildEnvironment, resolveConfiguredWorkspace, SENSITIVE_DIRECTORY_DENY_GLOBS, SENSITIVE_DIRECTORY_NAME_LIST, SENSITIVE_FILE_DENY_GLOBS, SENSITIVE_PATH_ALLOW_GLOBS, secureSystemPrompt, } from "../common/providerSecurity.js";
+import { CODEX_WEB_SEARCH_MODES, configuredSecurityMode, configuredSitesEnabled, configuredCodexWebSearchMode, ensureProviderWorkingDirectory, providerChildEnvironment, resolveConfiguredWorkspace, SENSITIVE_DIRECTORY_DENY_GLOBS, SENSITIVE_DIRECTORY_NAME_LIST, SENSITIVE_FILE_DENY_GLOBS, SENSITIVE_PATH_ALLOW_GLOBS, secureSystemPrompt, withSharedWorkspaceLane, } from "../common/providerSecurity.js";
 import { REASONING_EFFORTS, UnsupportedError, RunTimeoutError, } from "./types.js";
 import { readFile, stat } from "node:fs/promises";
 const require = createRequire(import.meta.url);
@@ -522,110 +522,112 @@ export class CodexProvider {
             this.appendHistory(userId, { type: "user.message", data: { content: prompt } });
             const context = resolveSessionContext({ transportContext: options?.transportContext, profile: options?.contextProfile, userInstructionContext: options?.userInstructionContext });
             const workingDirectory = this.workingDirOverrides.get(userId) ?? ensureProviderWorkingDirectory();
-            const runWithRulesetTools = (action) => context.rulesetsEnabled
-                ? this.rulesetTools.run(userId, options, (rulesetRuntime) => action(rulesetRuntime))
-                : action();
-            const response = await this.githubTools.run(userId, options, context.githubContributionsEnabled, githubRun => runWithRulesetTools(async (rulesetRuntime) => captureAgentArtifacts(workingDirectory, (artifactRun) => this.artifactTools.run(userId, artifactRun, imagePaths, options, async (runtime, staged) => {
-                runtime.providerSourceRoot = () => generatedImageThreadDirectory(this.sessions.get(userId)?.id ?? null);
-                const images = staged.filter((attachment) => attachment.kind !== "file");
-                const inputFor = (handoff, recovered = false) => {
-                    const recoveryPrompt = recovered ? options?.onSessionRecovery?.() : undefined;
-                    const turnPrompt = recoveryPrompt === undefined ? resolvedPrompt
-                        : fileContext.length ? `${recoveryPrompt}\n\n${fileContext.join("\n\n")}` : recoveryPrompt;
-                    const basePrompt = withArtifactOutputPrompt(artifactInputPrompt(withContextTurn(turnPrompt, { userInstructionContext: options?.userInstructionContext }), staged), artifactRun, options?.transportContext);
-                    const artifactPrompt = githubContributionPrompt(rulesetRuntime ? rulesetToolPrompt(basePrompt, rulesetRuntime) : basePrompt, githubRun);
-                    return images.length > 0
-                        ? [
-                            { type: "text", text: withHandoff(artifactPrompt, handoff) },
-                            ...images.map((a) => ({ type: "local_image", path: a.path })),
-                        ]
-                        : withHandoff(artifactPrompt, handoff);
-                };
-                const timeoutMs = providerTimeout("CODEX_TIMEOUT_MS", options);
-                const controller = new AbortController();
-                let timedOut = false;
-                let userTurnStarted = false;
-                let startedThreadId = null;
-                const stopProgress = startProgressUpdates(options);
-                let abortGrace;
-                let timeout;
-                const cancellationGraceMs = configuredMilliseconds("AI_CANCELLATION_GRACE_MS", 5_000);
-                let result;
-                let cancelHost = () => { };
-                let hostAbortGrace;
-                const cancelled = new Promise((_resolve, reject) => {
-                    cancelHost = () => {
-                        controller.abort(options?.signal?.reason);
-                        hostAbortGrace = setTimeout(() => {
-                            this.abandonTimedOutSession(userId, !userTurnStarted || this.handoffs.has(userId));
-                            reject(options?.signal?.reason ?? new Error('Generation cancelled.'));
-                        }, cancellationGraceMs);
+            return withSharedWorkspaceLane("other", workingDirectory, async () => {
+                const runWithRulesetTools = (action) => context.rulesetsEnabled
+                    ? this.rulesetTools.run(userId, options, (rulesetRuntime) => action(rulesetRuntime))
+                    : action();
+                const response = await this.githubTools.run(userId, options, context.githubContributionsEnabled, githubRun => runWithRulesetTools(async (rulesetRuntime) => captureAgentArtifacts(workingDirectory, (artifactRun) => this.artifactTools.run(userId, artifactRun, imagePaths, options, async (runtime, staged) => {
+                    runtime.providerSourceRoot = () => generatedImageThreadDirectory(this.sessions.get(userId)?.id ?? null);
+                    const images = staged.filter((attachment) => attachment.kind !== "file");
+                    const inputFor = (handoff, recovered = false) => {
+                        const recoveryPrompt = recovered ? options?.onSessionRecovery?.() : undefined;
+                        const turnPrompt = recoveryPrompt === undefined ? resolvedPrompt
+                            : fileContext.length ? `${recoveryPrompt}\n\n${fileContext.join("\n\n")}` : recoveryPrompt;
+                        const basePrompt = withArtifactOutputPrompt(artifactInputPrompt(withContextTurn(turnPrompt, { userInstructionContext: options?.userInstructionContext }), staged), artifactRun, options?.transportContext);
+                        const artifactPrompt = githubContributionPrompt(rulesetRuntime ? rulesetToolPrompt(basePrompt, rulesetRuntime) : basePrompt, githubRun);
+                        return images.length > 0
+                            ? [
+                                { type: "text", text: withHandoff(artifactPrompt, handoff) },
+                                ...images.map((a) => ({ type: "local_image", path: a.path })),
+                            ]
+                            : withHandoff(artifactPrompt, handoff);
                     };
-                });
-                options?.signal?.addEventListener('abort', cancelHost, { once: true });
-                if (options?.signal?.aborted)
-                    cancelHost();
-                try {
-                    const run = this.enqueueSessionOperation(userId, async () => {
-                        const thread = await this.getOrCreateSession(userId, context, controller.signal);
-                        return this.runWithSessionRecovery(userId, context, controller.signal, thread, current => runCodexCapturingEvents(current, inputFor(this.handoffs.get(userId), current !== thread || Boolean(previousSessionId && current.id !== previousSessionId)), controller.signal, () => {
-                            controller.signal.throwIfAborted();
-                            if (!current.id || current.id === startedThreadId)
-                                return;
-                            this.store.set(userId, current.id, context.applied, this.handoffs.get(userId));
-                            startedThreadId = current.id;
-                            userTurnStarted = true;
-                        }));
-                    });
-                    const deadline = new Promise((_resolve, reject) => {
-                        timeout = setTimeout(() => {
-                            timedOut = true;
-                            controller.abort();
-                            abortGrace = setTimeout(() => {
+                    const timeoutMs = providerTimeout("CODEX_TIMEOUT_MS", options);
+                    const controller = new AbortController();
+                    let timedOut = false;
+                    let userTurnStarted = false;
+                    let startedThreadId = null;
+                    const stopProgress = startProgressUpdates(options);
+                    let abortGrace;
+                    let timeout;
+                    const cancellationGraceMs = configuredMilliseconds("AI_CANCELLATION_GRACE_MS", 5_000);
+                    let result;
+                    let cancelHost = () => { };
+                    let hostAbortGrace;
+                    const cancelled = new Promise((_resolve, reject) => {
+                        cancelHost = () => {
+                            controller.abort(options?.signal?.reason);
+                            hostAbortGrace = setTimeout(() => {
                                 this.abandonTimedOutSession(userId, !userTurnStarted || this.handoffs.has(userId));
-                                reject(new RunTimeoutError(this.displayName, timeoutMs, false));
+                                reject(options?.signal?.reason ?? new Error('Generation cancelled.'));
                             }, cancellationGraceMs);
-                        }, timeoutMs);
+                        };
                     });
-                    result = await Promise.race([run, deadline, cancelled]);
-                    options?.signal?.throwIfAborted();
-                    if (timedOut) {
-                        this.abandonTimedOutSession(userId, !userTurnStarted || this.handoffs.has(userId));
-                        throw new RunTimeoutError(this.displayName, timeoutMs, true);
+                    options?.signal?.addEventListener('abort', cancelHost, { once: true });
+                    if (options?.signal?.aborted)
+                        cancelHost();
+                    try {
+                        const run = this.enqueueSessionOperation(userId, async () => {
+                            const thread = await this.getOrCreateSession(userId, context, controller.signal);
+                            return this.runWithSessionRecovery(userId, context, controller.signal, thread, current => runCodexCapturingEvents(current, inputFor(this.handoffs.get(userId), current !== thread || Boolean(previousSessionId && current.id !== previousSessionId)), controller.signal, () => {
+                                controller.signal.throwIfAborted();
+                                if (!current.id || current.id === startedThreadId)
+                                    return;
+                                this.store.set(userId, current.id, context.applied, this.handoffs.get(userId));
+                                startedThreadId = current.id;
+                                userTurnStarted = true;
+                            }));
+                        });
+                        const deadline = new Promise((_resolve, reject) => {
+                            timeout = setTimeout(() => {
+                                timedOut = true;
+                                controller.abort();
+                                abortGrace = setTimeout(() => {
+                                    this.abandonTimedOutSession(userId, !userTurnStarted || this.handoffs.has(userId));
+                                    reject(new RunTimeoutError(this.displayName, timeoutMs, false));
+                                }, cancellationGraceMs);
+                            }, timeoutMs);
+                        });
+                        result = await Promise.race([run, deadline, cancelled]);
+                        options?.signal?.throwIfAborted();
+                        if (timedOut) {
+                            this.abandonTimedOutSession(userId, !userTurnStarted || this.handoffs.has(userId));
+                            throw new RunTimeoutError(this.displayName, timeoutMs, true);
+                        }
                     }
-                }
-                catch (error) {
-                    if (timedOut && !(error instanceof RunTimeoutError)) {
-                        this.abandonTimedOutSession(userId, !userTurnStarted || this.handoffs.has(userId));
-                        throw new RunTimeoutError(this.displayName, timeoutMs, true);
+                    catch (error) {
+                        if (timedOut && !(error instanceof RunTimeoutError)) {
+                            this.abandonTimedOutSession(userId, !userTurnStarted || this.handoffs.has(userId));
+                            throw new RunTimeoutError(this.displayName, timeoutMs, true);
+                        }
+                        throw error;
                     }
-                    throw error;
-                }
-                finally {
-                    options?.signal?.removeEventListener("abort", cancelHost);
-                    clearTimeout(hostAbortGrace);
-                    clearTimeout(timeout);
-                    clearTimeout(abortGrace);
-                    stopProgress();
-                }
-                if (result && this.sessions.get(userId)?.id) {
-                    this.store.set(userId, this.sessions.get(userId).id, context.applied);
-                    this.handoffs.delete(userId);
-                }
-                const finalResponse = result.finalResponse || this.extractFinalResponse(result.items)
-                    || (options?.transportContext?.attachments ? "" : "(no response)");
-                const generatedRoot = codexGeneratedImagesRoot();
-                return {
-                    content: finalResponse,
-                    fallbackArtifacts: result.generatedImagePaths.map((savedPath, index) => ({
-                        path: savedPath,
-                        trustedRoot: generatedRoot,
-                        displayName: `generated-image-${index + 1}${path.extname(savedPath)}`,
-                    })),
-                };
-            }), Boolean(options?.transportContext?.attachments))));
-            this.appendHistory(userId, { type: "assistant.message", data: { content: response.content } });
-            return response;
+                    finally {
+                        options?.signal?.removeEventListener("abort", cancelHost);
+                        clearTimeout(hostAbortGrace);
+                        clearTimeout(timeout);
+                        clearTimeout(abortGrace);
+                        stopProgress();
+                    }
+                    if (result && this.sessions.get(userId)?.id) {
+                        this.store.set(userId, this.sessions.get(userId).id, context.applied);
+                        this.handoffs.delete(userId);
+                    }
+                    const finalResponse = result.finalResponse || this.extractFinalResponse(result.items)
+                        || (options?.transportContext?.attachments ? "" : "(no response)");
+                    const generatedRoot = codexGeneratedImagesRoot();
+                    return {
+                        content: finalResponse,
+                        fallbackArtifacts: result.generatedImagePaths.map((savedPath, index) => ({
+                            path: savedPath,
+                            trustedRoot: generatedRoot,
+                            displayName: `generated-image-${index + 1}${path.extname(savedPath)}`,
+                        })),
+                    };
+                }), Boolean(options?.transportContext?.attachments))));
+                this.appendHistory(userId, { type: "assistant.message", data: { content: response.content } });
+                return response;
+            }, options?.signal);
         });
         this.messageQueues.set(userId, next.catch(() => { }));
         return next;

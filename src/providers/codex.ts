@@ -30,6 +30,7 @@ import {
   SENSITIVE_FILE_DENY_GLOBS,
   SENSITIVE_PATH_ALLOW_GLOBS,
   secureSystemPrompt,
+  withSharedWorkspaceLane,
   type CodexWebSearchMode,
 } from "../common/providerSecurity.js";
 import {
@@ -618,6 +619,7 @@ export class CodexProvider implements Provider {
       this.appendHistory(userId, { type: "user.message", data: { content: prompt } });
       const context = resolveSessionContext({ transportContext: options?.transportContext, profile: options?.contextProfile, userInstructionContext: options?.userInstructionContext });
       const workingDirectory = this.workingDirOverrides.get(userId) ?? ensureProviderWorkingDirectory();
+      return withSharedWorkspaceLane("other", workingDirectory, async () => {
       const runWithRulesetTools = <T>(action: (rulesetRuntime?: RulesetTools) => Promise<T>) =>
         context.rulesetsEnabled
           ? this.rulesetTools.run(userId, options, (rulesetRuntime) => action(rulesetRuntime))
@@ -721,6 +723,7 @@ export class CodexProvider implements Provider {
       }), Boolean(options?.transportContext?.attachments))));
       this.appendHistory(userId, { type: "assistant.message", data: { content: response.content } });
       return response;
+      }, options?.signal);
     });
 
     this.messageQueues.set(userId, next.catch(() => {}));

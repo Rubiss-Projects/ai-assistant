@@ -245,16 +245,25 @@ const SENSITIVE_FILE_NAME_LIST = [
   ".npmrc",
   ".pypirc",
   "auth.json",
+  "gemini-extension.json",
 ] as const;
 export const SENSITIVE_DIRECTORY_NAME_LIST = [
+  ".agent",
+  ".agents",
+  ".antigravity",
+  ".antigravity-plugin",
   ".aws",
   ".claude",
+  ".claude-plugin",
   ".codex",
   ".config",
   ".copilot",
   ".gemini",
+  ".gemini-plugin",
   ".opencode",
   ".ssh",
+  "_agent",
+  "_agents",
 ] as const;
 const SENSITIVE_FILE_NAMES = new Set<string>(SENSITIVE_FILE_NAME_LIST);
 const SENSITIVE_DIRECTORY_NAMES = new Set<string>(SENSITIVE_DIRECTORY_NAME_LIST);
@@ -278,6 +287,8 @@ export const SENSITIVE_FILE_DENY_GLOBS = [
   "**/.*",
   "**/.*/**",
   ...AUTH_JSON_CASE_VARIANTS.flatMap((name) => [name, `**/${name}`]),
+  "gemini-extension.json",
+  "**/gemini-extension.json",
 ] as const;
 
 export const SENSITIVE_DIRECTORY_DENY_GLOBS: readonly string[] = SENSITIVE_DIRECTORY_NAME_LIST.flatMap((name) => [
@@ -351,6 +362,111 @@ export function resolveConfiguredWorkspace(
     throw new Error("Credential and provider state directories cannot be used as workspaces.");
   }
   return canonical;
+}
+
+export type SharedWorkspaceLane = "antigravity" | "other";
+
+interface WorkspaceLease {
+  lane: SharedWorkspaceLane;
+  directory: string;
+}
+
+interface WorkspaceWaiter {
+  lane: SharedWorkspaceLane;
+  directory: string;
+  signal?: AbortSignal;
+  resolve: (lease: WorkspaceLease) => void;
+  reject: (error: unknown) => void;
+  onAbort?: () => void;
+}
+
+const activeWorkspaceLeases = new Set<WorkspaceLease>();
+const pendingWorkspaceWaiters: WorkspaceWaiter[] = [];
+
+function workspacesOverlap(left: string, right: string): boolean {
+  return pathIsWithin(left, right) || pathIsWithin(right, left);
+}
+
+function hasConflictingActiveLease(lane: SharedWorkspaceLane, directory: string): boolean {
+  for (const lease of activeWorkspaceLeases) {
+    if (lease.lane !== lane && workspacesOverlap(lease.directory, directory)) return true;
+  }
+  return false;
+}
+
+function drainWorkspaceWaiters(): void {
+  for (let i = 0; i < pendingWorkspaceWaiters.length; ) {
+    const waiter = pendingWorkspaceWaiters[i]!;
+    if (hasConflictingActiveLease(waiter.lane, waiter.directory)) {
+      i += 1;
+      continue;
+    }
+    // Preserve FIFO fairness when an earlier conflicting waiter on an overlapping path is waiting.
+    const blockedByEarlier = pendingWorkspaceWaiters
+      .slice(0, i)
+      .some((earlier) => earlier.lane !== waiter.lane && workspacesOverlap(earlier.directory, waiter.directory));
+    if (blockedByEarlier) {
+      i += 1;
+      continue;
+    }
+    pendingWorkspaceWaiters.splice(i, 1);
+    if (waiter.signal && waiter.onAbort) {
+      waiter.signal.removeEventListener("abort", waiter.onAbort);
+    }
+    // Register the lease synchronously before waking so subsequent waiters see it immediately.
+    const lease: WorkspaceLease = { lane: waiter.lane, directory: waiter.directory };
+    activeWorkspaceLeases.add(lease);
+    waiter.resolve(lease);
+  }
+}
+
+/**
+ * Coordinates shared-mode turns across Antigravity and other providers on overlapping
+ * workspace paths so a concurrent shell-capable provider cannot mutate workspace
+ * customization files between Antigravity's pre-flight scan and ACP session startup.
+ * Same-lane turns remain concurrent; unrestricted mode runs without coordination.
+ */
+export async function withSharedWorkspaceLane<T>(
+  lane: SharedWorkspaceLane,
+  workingDirectory: string,
+  action: () => Promise<T>,
+  signal?: AbortSignal,
+  source: Environment = process.env,
+): Promise<T> {
+  if (!sharedSecurityEnabled(source)) return action();
+  signal?.throwIfAborted();
+  const directory = canonicalizeForPolicy(workingDirectory);
+
+  const blockedByWaiter = pendingWorkspaceWaiters.some(
+    (waiter) => waiter.lane !== lane && workspacesOverlap(waiter.directory, directory),
+  );
+  let lease: WorkspaceLease;
+  if (hasConflictingActiveLease(lane, directory) || blockedByWaiter) {
+    lease = await new Promise<WorkspaceLease>((resolve, reject) => {
+      const waiter: WorkspaceWaiter = { lane, directory, signal, resolve, reject };
+      if (signal) {
+        const onAbort = () => {
+          const index = pendingWorkspaceWaiters.indexOf(waiter);
+          if (index !== -1) pendingWorkspaceWaiters.splice(index, 1);
+          reject(signal.reason ?? new Error("Operation aborted while waiting for workspace lock."));
+          drainWorkspaceWaiters();
+        };
+        waiter.onAbort = onAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      pendingWorkspaceWaiters.push(waiter);
+    });
+  } else {
+    lease = { lane, directory };
+    activeWorkspaceLeases.add(lease);
+  }
+
+  try {
+    return await action();
+  } finally {
+    activeWorkspaceLeases.delete(lease);
+    drainWorkspaceWaiters();
+  }
 }
 
 export const EXTERNAL_WRITE_BOUNDARY_INSTRUCTIONS = [
