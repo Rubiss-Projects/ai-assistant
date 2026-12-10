@@ -1,9 +1,31 @@
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { ARTIFACT_TOOLS } from "./artifactToolDefinitions.js";
 import { RULESET_TOOLS } from "./rulesetToolDefinitions.js";
 import type { ArtifactMcpConfig } from "./artifactToolBridge.js";
 import type { RulesetMcpConfig } from "./rulesetToolBridge.js";
 import { githubContributionTools } from "./githubContributionToolDefinitions.js";
 import type { GitHubContributionMcpConfig } from "./githubContributionToolBridge.js";
+
+/**
+ * Builds Node launch args and dev-only temporary-directory env vars for a
+ * host-owned MCP stdio adapter so tsx uses the active writable TMPDIR inside sandboxes.
+ */
+export function localMcpBridgeLaunch(
+  moduleUrl: string,
+  scriptStem: string,
+): { args: string[]; env: Record<string, string> } {
+  const development = moduleUrl.endsWith(".ts");
+  const script = fileURLToPath(new URL(`../${scriptStem}.${development ? "ts" : "js"}`, moduleUrl));
+  if (!development) return { args: [script], env: {} };
+  const args = ["--import", pathToFileURL(createRequire(moduleUrl).resolve("tsx")).href, script];
+  const env: Record<string, string> = {};
+  for (const key of ["TMPDIR", "TMP", "TEMP"] as const) {
+    const value = process.env[key];
+    if (value) env[key] = value;
+  }
+  return { args, env };
+}
 
 function localServerToml(
   config: { command: string; args: string[]; env: Record<string, string> },

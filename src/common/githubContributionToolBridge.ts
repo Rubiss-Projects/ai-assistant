@@ -1,8 +1,7 @@
 import { createServer, type Server } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SendMessageOptions } from "../providers/types.js";
+import { localMcpBridgeLaunch } from "./hostMcpConfig.js";
 import { githubContributionsEnabled, contributionReviewsEnabled } from "./githubContributionConfig.js";
 import { githubContributionService, validateContributionChanges, type ContributionCaller, type GitHubContributions } from "./githubContributions.js";
 import { githubContributionCallLimits, GITHUB_CONTRIBUTION_TIMEOUT_MS, githubContributionTools } from "./githubContributionToolDefinitions.js";
@@ -107,10 +106,8 @@ class GitHubContributionConnection {
         this.server.unref();
         const address = this.server.address();
         if (!address || typeof address === "string") { reject(new Error("Could not start contribution bridge.")); return; }
-        const development = import.meta.url.endsWith(".ts");
-        const script = fileURLToPath(new URL(`../githubContributionMcp.${development ? "ts" : "js"}`, import.meta.url));
-        const args = development ? ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href, script] : [script];
-        resolve({ command: process.execPath, args, env: { AI_GITHUB_BRIDGE_URL: `http://127.0.0.1:${address.port}/call`, AI_GITHUB_BRIDGE_TOKEN: this.token, AI_GITHUB_CODEX_REVIEWS: String(contributionReviewsEnabled()) } });
+        const launch = localMcpBridgeLaunch(import.meta.url, "githubContributionMcp");
+        resolve({ command: process.execPath, args: launch.args, env: { ...launch.env, AI_GITHUB_BRIDGE_URL: `http://127.0.0.1:${address.port}/call`, AI_GITHUB_BRIDGE_TOKEN: this.token, AI_GITHUB_CODEX_REVIEWS: String(contributionReviewsEnabled()) } });
       });
     });
   }
