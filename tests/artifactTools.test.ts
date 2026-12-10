@@ -172,9 +172,16 @@ test("a single Discord attachment downloads immediately; cancellation revokes pe
 
 test("real MCP stdio transport lists and calls tools, isolates sessions, and revokes completed runs", async (t) => {
   const workspace = await fixture(t);
+  const previousTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = workspace;
+  t.after(() => {
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
+  });
   const sessions = new ArtifactToolSessions();
   t.after(() => sessions.shutdown());
   const config = await sessions.config("session-a");
+  assert.equal(config.env.TMPDIR, workspace);
   const client = new Client({ name: "artifact-test", version: "1" });
   await client.connect(new StdioClientTransport({ ...config, stderr: "pipe" }));
   t.after(() => client.close());

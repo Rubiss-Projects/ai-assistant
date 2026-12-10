@@ -1,9 +1,8 @@
 import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
 import { ArtifactTools } from "./artifactTools.js";
 import { ARTIFACT_TOOLS } from "./artifactToolDefinitions.js";
+import { localMcpBridgeLaunch } from "./hostMcpConfig.js";
 import type { ArtifactRun } from "./agentResponse.js";
 import type { SendAttachment, SendMessageOptions } from "../providers/types.js";
 
@@ -49,10 +48,9 @@ class ArtifactConnection {
         this.server.unref();
         const address = this.server.address();
         if (!address || typeof address === "string") { reject(new Error("Could not start artifact bridge.")); return; }
-        const development = import.meta.url.endsWith(".ts");
-        const script = fileURLToPath(new URL(`../artifactMcp.${development ? "ts" : "js"}`, import.meta.url));
-        const args = development ? ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href, script] : [script];
-        resolve({ command: process.execPath, args, env: {
+        const launch = localMcpBridgeLaunch(import.meta.url, "artifactMcp");
+        resolve({ command: process.execPath, args: launch.args, env: {
+          ...launch.env,
           AI_ARTIFACT_BRIDGE_URL: `http://127.0.0.1:${address.port}/call`, AI_ARTIFACT_BRIDGE_TOKEN: this.token,
         } });
       });
