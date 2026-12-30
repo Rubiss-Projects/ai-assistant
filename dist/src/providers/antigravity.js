@@ -10,7 +10,7 @@ import { RulesetToolSessions, rulesetToolPrompt } from "../common/rulesetToolBri
 import { GitHubContributionSessions, githubContributionPrompt } from "../common/githubContributionToolBridge.js";
 import { configuredMilliseconds, providerTimeout, startProgressUpdates } from "../common/runLifecycle.js";
 import { configuredSecurityMode, ensureProviderWorkingDirectory, resolveConfiguredWorkspace, withSharedWorkspaceLane, } from "../common/providerSecurity.js";
-import { AntigravityAcpClient, antigravityAppendsSystemPrompt, antigravityAuthConfigIssue, antigravityEnvironment, antigravityPermissionDecision, assertAntigravityWorkspaceSafeForSharedMode, configuredAntigravityAuth, extractAntigravityModelOptions, extractAntigravityThinkingConfig, flattenSelectOptionItems, isAntigravityMissingOrBrokenSessionError, isAntigravitySignInRequiredError, normalizeAcpConfigOptions, prepareAntigravityProfile, readAntigravityLastStepIndex, readAntigravityTranscriptHistory, readAntigravityTurnFailure, removeAntigravitySessionFiles, resolveAntigravityBinary, resolveAntigravityHome, selectAntigravityPermissionResponse, } from "./antigravityAcp.js";
+import { AntigravityAcpClient, antigravityAppendsSystemPrompt, antigravityAuthConfigIssue, antigravityEnvironment, antigravityPermissionDecision, assertAntigravityWorkspaceSafeForSharedMode, collectAntigravitySandboxMasks, configuredAntigravityAuth, extractAntigravityModelOptions, extractAntigravityThinkingConfig, flattenSelectOptionItems, isAntigravityMissingOrBrokenSessionError, isAntigravitySignInRequiredError, normalizeAcpConfigOptions, prepareAntigravityProfile, readAntigravityLastStepIndex, readAntigravityTranscriptHistory, readAntigravityTurnFailure, removeAntigravitySessionFiles, resolveAntigravityBinary, resolveAntigravityHome, selectAntigravityPermissionResponse, } from "./antigravityAcp.js";
 import { RunTimeoutError, UnsupportedError, } from "./types.js";
 function readPackageVersion() {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -273,6 +273,9 @@ export class AntigravityProvider {
         const securityMode = configuredSecurityMode();
         assertAntigravityWorkspaceSafeForSharedMode(params.workingDirectory);
         const profile = prepareAntigravityProfile(process.env, auth);
+        const sandboxMasks = profile.sandboxEnabled
+            ? collectAntigravitySandboxMasks(params.workingDirectory)
+            : undefined;
         const env = antigravityEnvironment(profile, process.env, auth);
         const binary = resolveAntigravityBinary();
         const effectiveSystemPrompt = antigravitySharedSystemPrompt(params.systemPrompt, securityMode, profile.sandboxEnabled);
@@ -287,6 +290,7 @@ export class AntigravityProvider {
             cwd: params.workingDirectory,
             env,
             sandbox: profile.sandboxEnabled,
+            sandboxMasks,
             clientVersion: PACKAGE_VERSION,
             onPermissionRequest: (request) => {
                 if (securityMode === "unrestricted") {

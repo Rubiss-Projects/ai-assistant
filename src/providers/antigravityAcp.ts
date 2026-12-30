@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,7 @@ import {
   canonicalizeForPolicy,
   configuredSecurityMode,
   configuredWorkspaceRoot,
+  isSensitivePath,
   pathIsWithin,
   providerChildEnvironment,
   workspacePathIsAllowed,
@@ -510,18 +511,176 @@ export function assertAntigravityWorkspaceSafeForSharedMode(
   }
 }
 
+export interface AntigravitySandboxMasks {
+  files: string[];
+  directories: string[];
+}
+
+const MAX_SANDBOX_MASK_MOUNTS = 2048;
+const SANDBOX_MASK_WRAPPER_SCRIPT = [
+  "set -eu",
+  'fc="$1"; shift',
+  'while [ "$fc" -gt 0 ]; do mount --bind /dev/null "$1"; shift; fc=$((fc - 1)); done',
+  'dc="$1"; shift',
+  'while [ "$dc" -gt 0 ]; do mount -t tmpfs -o ro,size=4k,mode=0555 tmpfs "$1"; shift; dc=$((dc - 1)); done',
+  'exec "$@"',
+].join("; ");
+
+let cachedLinuxSandboxSupport: boolean | undefined;
+
 /**
- * Shared-mode terminal sandboxing uses Antigravity's Linux namespace sandbox (`sbox`),
- * which isolates credentials, cross-session state, PIDs, `/tmp`, and networking while
- * mounting the workspace read-only. Non-Linux hosts keep `command(*)` denied because
- * Windows AppContainer exposes paths outside the user profile and macOS Seatbelt is
- * not audited for shared multi-user deployments.
+ * Probes whether the Linux host permits the user/mount/UTS/PID namespace operations
+ * required both to mask sensitive workspace paths and to run Antigravity's `sbox`.
+ * Cached per process; hosts lacking `systempaths=unconfined`, `sethostname`, or
+ * unprivileged user namespaces fail closed to `strict` (`command(*)` denied).
+ */
+export function probeAntigravityLinuxSandbox(platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "linux") return false;
+  if (cachedLinuxSandboxSupport !== undefined) return cachedLinuxSandboxSupport;
+
+  let tempRoot: string | undefined;
+  try {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ai-agy-sbx-probe-"));
+    const procDir = path.join(tempRoot, "proc");
+    const dirTarget = path.join(tempRoot, "dir");
+    const fileTarget = path.join(tempRoot, "file");
+    fs.mkdirSync(procDir, { mode: 0o700 });
+    fs.mkdirSync(dirTarget, { mode: 0o700 });
+    fs.writeFileSync(fileTarget, "", { mode: 0o600 });
+
+    const probe = spawnSync(
+      "unshare",
+      [
+        "-Ur",
+        "-m",
+        "-u",
+        "-p",
+        "-f",
+        `--mount-proc=${procDir}`,
+        "--",
+        "/bin/sh",
+        "-c",
+        'mount --bind /dev/null "$1" && mount -t tmpfs -o ro,size=4k,mode=0555 tmpfs "$2" && hostname sandbox',
+        "_",
+        fileTarget,
+        dirTarget,
+      ],
+      { stdio: "ignore", timeout: 5_000 },
+    );
+    cachedLinuxSandboxSupport = !probe.error && probe.status === 0;
+  } catch {
+    cachedLinuxSandboxSupport = false;
+  } finally {
+    if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+  return cachedLinuxSandboxSupport;
+}
+
+/**
+ * Shared-mode terminal sandboxing uses Antigravity's Linux namespace sandbox (`sbox`)
+ * inside a locked mount namespace that masks workspace sensitive files and directories.
+ * Non-Linux hosts and Linux hosts without full user-namespace support stay fail-closed
+ * (`command(*)` denied).
  */
 export function antigravitySharedSandboxEnabled(
   securityMode: SecurityMode,
   platform: NodeJS.Platform = process.platform,
+  linuxSandboxAvailable: boolean = probeAntigravityLinuxSandbox(platform),
 ): boolean {
-  return securityMode === "shared" && platform === "linux";
+  return securityMode === "shared" && platform === "linux" && linuxSandboxAvailable;
+}
+
+/**
+ * Walks `workingDirectory` to collect every file and directory matching `isSensitivePath`
+ * so an outer Linux mount namespace can mask them with `/dev/null` and empty read-only
+ * `tmpfs` before launching `antigravity acp --sandbox`. Fails closed on unreadable
+ * directories, sensitive external symlinks, special files, or excessive mount counts.
+ */
+export function collectAntigravitySandboxMasks(
+  workingDirectory: string,
+  maxMounts: number = MAX_SANDBOX_MASK_MOUNTS,
+): AntigravitySandboxMasks {
+  const canonicalRoot = canonicalizeForPolicy(workingDirectory);
+  const files = new Set<string>();
+  const directories = new Set<string>();
+
+  const recordMask = (kind: "file" | "dir", target: string): void => {
+    const targetSet = kind === "dir" ? directories : files;
+    if (targetSet.has(target)) return;
+    if (files.size + directories.size >= maxMounts) {
+      throw new Error(
+        `Refusing to start sandboxed Antigravity in shared mode: workspace contains more than ${maxMounts} sensitive paths to mask.`,
+      );
+    }
+    targetSet.add(target);
+  };
+
+  const walk = (directory: string, relativeBase: string): void => {
+    const entries = fs.readdirSync(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      const relative = relativeBase ? path.join(relativeBase, entry.name) : entry.name;
+      const fullPath = path.join(directory, entry.name);
+
+      if (entry.isSymbolicLink()) {
+        if (!isSensitivePath(relative)) continue;
+        let resolved: string;
+        try {
+          resolved = fs.realpathSync.native(fullPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw new Error(
+            `Refusing to start sandboxed Antigravity in shared mode: could not inspect sensitive symlink ${fullPath}.`,
+          );
+        }
+        if (!pathIsWithin(canonicalRoot, resolved)) {
+          throw new Error(
+            `Refusing to start sandboxed Antigravity in shared mode: sensitive symlink ${fullPath} resolves outside the workspace.`,
+          );
+        }
+        const targetStats = fs.statSync(resolved);
+        if (targetStats.isDirectory()) recordMask("dir", resolved);
+        else if (targetStats.isFile()) recordMask("file", resolved);
+        else {
+          throw new Error(
+            `Refusing to start sandboxed Antigravity in shared mode: sensitive path ${fullPath} targets a non-regular file.`,
+          );
+        }
+        continue;
+      }
+
+      if (isSensitivePath(relative)) {
+        if (entry.isDirectory()) {
+          recordMask("dir", fullPath);
+          continue;
+        }
+        if (entry.isFile()) {
+          recordMask("file", fullPath);
+          continue;
+        }
+        throw new Error(
+          `Refusing to start sandboxed Antigravity in shared mode: sensitive path ${fullPath} is not a regular file or directory.`,
+        );
+      }
+
+      if (entry.isDirectory()) walk(fullPath, relative);
+    }
+  };
+
+  walk(canonicalRoot, "");
+
+  // Drop paths already hidden beneath a masked ancestor directory so bind mounts stay valid.
+  const sortedDirs = [...directories].sort((a, b) => a.length - b.length);
+  const minimalDirs: string[] = [];
+  for (const dir of sortedDirs) {
+    if (!minimalDirs.some((ancestor) => pathIsWithin(ancestor, dir))) {
+      minimalDirs.push(dir);
+    }
+  }
+  const minimalFiles = [...files]
+    .filter((file) => !minimalDirs.some((ancestor) => pathIsWithin(ancestor, file)))
+    .sort();
+
+  return { files: minimalFiles, directories: minimalDirs.sort() };
 }
 
 /** Builds the `antigravity-acp/settings.json` payload matching T3 Code and security mode. */
@@ -529,6 +688,7 @@ export function antigravityProfileSettings(
   auth: AntigravityAuthConfig,
   securityMode: SecurityMode,
   platform: NodeJS.Platform = process.platform,
+  linuxSandboxAvailable?: boolean,
 ): string {
   const gcp = {
     ...(auth.gcpProject ? { project: auth.gcpProject } : {}),
@@ -540,7 +700,7 @@ export function antigravityProfileSettings(
   };
   if (securityMode === "shared") {
     base.agentMode = "";
-    if (antigravitySharedSandboxEnabled(securityMode, platform)) {
+    if (antigravitySharedSandboxEnabled(securityMode, platform, linuxSandboxAvailable)) {
       base.enableTerminalSandbox = true;
       base.toolPermission = "proceed-in-sandbox";
       base.permissions = {
@@ -611,6 +771,7 @@ export function prepareAntigravityProfile(
   source: Environment = process.env,
   auth: AntigravityAuthConfig = configuredAntigravityAuth(source),
   platform: NodeJS.Platform = process.platform,
+  linuxSandboxAvailable?: boolean,
 ): AntigravityProfile {
   const securityMode = configuredSecurityMode(source);
   if (securityMode === "shared") assertAntigravityStateOutsideWorkspace(source);
@@ -621,9 +782,9 @@ export function prepareAntigravityProfile(
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (platform !== "win32") fs.chmodSync(directory, 0o700);
   }
-  const sandboxEnabled = antigravitySharedSandboxEnabled(securityMode, platform);
+  const sandboxEnabled = antigravitySharedSandboxEnabled(securityMode, platform, linuxSandboxAvailable);
   const settingsPath = path.join(acpDirectory, "settings.json");
-  fs.writeFileSync(settingsPath, antigravityProfileSettings(auth, securityMode, platform), { mode: 0o600 });
+  fs.writeFileSync(settingsPath, antigravityProfileSettings(auth, securityMode, platform, linuxSandboxAvailable), { mode: 0o600 });
 
   const helperExecutable = platform === "win32" ? process.execPath.replaceAll("\\", "/") : process.execPath;
   const browserCommand = [helperExecutable, "-e", ANTIGRAVITY_BROWSER_HELPER_SOURCE, "--", "%s"]
@@ -1188,8 +1349,47 @@ export interface AntigravityAcpClientOptions {
   clientVersion: string;
   /** Passes `--sandbox` to `antigravity acp` so shared-mode terminal commands stay sandboxed. */
   sandbox?: boolean;
+  /** Workspace sensitive paths to mask in a locked outer Linux mount namespace before execing ACP. */
+  sandboxMasks?: AntigravitySandboxMasks;
   onPermissionRequest: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse> | AcpPermissionResponse;
   onSessionUpdate?: (notification: AcpSessionUpdateNotification) => void;
+}
+
+/** Builds the spawn command and argv for `antigravity acp`, wrapping in `unshare` when masks apply. */
+export function antigravityAcpSpawnSpec(
+  options: Pick<AntigravityAcpClientOptions, "binary" | "profile" | "sandbox" | "sandboxMasks">,
+): { command: string; args: string[] } {
+  const acpArgs = [
+    "acp",
+    ...(options.sandbox ? ["--sandbox"] : []),
+    "--gemini-dir",
+    options.profile.geminiHome,
+    "--app-data-dir",
+    "antigravity-acp",
+  ];
+  const files = options.sandboxMasks?.files ?? [];
+  const directories = options.sandboxMasks?.directories ?? [];
+  if (options.sandbox && (files.length > 0 || directories.length > 0)) {
+    return {
+      command: "unshare",
+      args: [
+        "-Ur",
+        "-m",
+        "--",
+        "/bin/sh",
+        "-c",
+        SANDBOX_MASK_WRAPPER_SCRIPT,
+        "_",
+        String(files.length),
+        ...files,
+        String(directories.length),
+        ...directories,
+        options.binary,
+        ...acpArgs,
+      ],
+    };
+  }
+  return { command: options.binary, args: acpArgs };
 }
 
 /**
@@ -1207,22 +1407,12 @@ export class AntigravityAcpClient {
   private protocolVersion = 1;
 
   constructor(private readonly options: AntigravityAcpClientOptions) {
-    this.child = spawn(
-      options.binary,
-      [
-        "acp",
-        ...(options.sandbox ? ["--sandbox"] : []),
-        "--gemini-dir",
-        options.profile.geminiHome,
-        "--app-data-dir",
-        "antigravity-acp",
-      ],
-      {
-        cwd: options.cwd,
-        env: options.env,
-        stdio: ["pipe", "pipe", "pipe"],
-      },
-    );
+    const launch = antigravityAcpSpawnSpec(options);
+    this.child = spawn(launch.command, launch.args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
 
     this.child.stdout.on("data", (chunk: Buffer) => this.handleStdout(chunk));
     this.child.stderr.on("data", (chunk: Buffer) => this.handleStderr(chunk));

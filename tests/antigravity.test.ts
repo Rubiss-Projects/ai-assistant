@@ -13,6 +13,7 @@ import {
 } from "../src/providers/antigravity.js";
 import {
   AntigravityBrokenSessionError,
+  antigravityAcpSpawnSpec,
   antigravityEnvironment,
   antigravityPermissionDecision,
   antigravityProfileSettings,
@@ -20,9 +21,11 @@ import {
   antigravityVersionSupported,
   assertAntigravityStateOutsideWorkspace,
   assertAntigravityWorkspaceSafeForSharedMode,
+  collectAntigravitySandboxMasks,
   configuredAntigravityAuth,
   isAntigravityCustomizationPath,
   prepareAntigravityProfile,
+  probeAntigravityLinuxSandbox,
   readAntigravityTurnFailure,
   type AcpPermissionRequest,
 } from "../src/providers/antigravityAcp.js";
@@ -135,7 +138,7 @@ test("Antigravity profile settings, environment sanitization, and workspace isol
   assert.equal(auth.authMethod, "oauth-personal");
   assert.equal(auth.apiKey, "");
 
-  const linuxProfile = prepareAntigravityProfile(sharedSource, auth, "linux");
+  const linuxProfile = prepareAntigravityProfile(sharedSource, auth, "linux", true);
   assert.equal(linuxProfile.sandboxEnabled, true);
   const linuxSettings = JSON.parse(readFileSync(join(linuxProfile.acpDirectory, "settings.json"), "utf8"));
   assert.deepEqual(linuxSettings.auth, { type: "oauth-personal" });
@@ -147,18 +150,25 @@ test("Antigravity profile settings, environment sanitization, and workspace isol
   assert.ok(linuxSettings.permissions.ask.includes("read_file(*)"));
   assert.ok(linuxSettings.permissions.ask.includes("write_file(*)"));
 
+  // Linux hosts without full user-namespace support fail closed to strict/no-command.
+  assert.equal(antigravitySharedSandboxEnabled("shared", "linux", false), false);
+  const linuxFallbackSettings = JSON.parse(antigravityProfileSettings(auth, "shared", "linux", false));
+  assert.equal(linuxFallbackSettings.enableTerminalSandbox, undefined);
+  assert.equal(linuxFallbackSettings.toolPermission, "strict");
+  assert.ok(linuxFallbackSettings.permissions.deny.includes("command(*)"));
+
   for (const nonLinux of ["darwin", "win32"] as const) {
-    assert.equal(antigravitySharedSandboxEnabled("shared", nonLinux), false);
-    const nonLinuxSettings = JSON.parse(antigravityProfileSettings(auth, "shared", nonLinux));
+    assert.equal(antigravitySharedSandboxEnabled("shared", nonLinux, true), false);
+    const nonLinuxSettings = JSON.parse(antigravityProfileSettings(auth, "shared", nonLinux, true));
     assert.equal(nonLinuxSettings.enableTerminalSandbox, undefined);
     assert.equal(nonLinuxSettings.toolPermission, "strict");
     assert.ok(nonLinuxSettings.permissions.deny.includes("command(*)"));
     assert.ok(nonLinuxSettings.permissions.deny.includes("unsandboxed(*)"));
   }
 
-  assert.equal(antigravitySharedSandboxEnabled("unrestricted", "linux"), false);
+  assert.equal(antigravitySharedSandboxEnabled("unrestricted", "linux", true), false);
   const profile = prepareAntigravityProfile(sharedSource, auth);
-  assert.equal(profile.sandboxEnabled, process.platform === "linux");
+  assert.equal(profile.sandboxEnabled, probeAntigravityLinuxSandbox());
 
   assert.equal(antigravitySharedSystemPrompt("Base", "unrestricted", true), "Base");
   assert.equal(
@@ -960,9 +970,10 @@ rl.on("line", (line) => {
 
   const blockedResp = await provider.sendMessage("spill-user-2", "TRY_SHELL");
   assert.match(blockedResp.content, /blocked by shared-mode security policy/i);
+  const expectedSandbox = probeAntigravityLinuxSandbox();
   assert.match(
     blockedResp.content,
-    process.platform === "linux" ? /Unsandboxed shell execution is disabled/i : /Arbitrary shell execution is disabled/i,
+    expectedSandbox ? /Unsandboxed shell execution is disabled/i : /Arbitrary shell execution is disabled/i,
   );
 
   const spawnedArgvs = readFileSync(argvLog, "utf8")
@@ -971,6 +982,77 @@ rl.on("line", (line) => {
     .map((line) => JSON.parse(line) as string[]);
   assert.ok(spawnedArgvs.length >= 2);
   for (const args of spawnedArgvs) {
-    assert.equal(args.includes("--sandbox"), process.platform === "linux");
+    assert.equal(args.includes("--sandbox"), expectedSandbox);
   }
+});
+
+test("Antigravity sandbox masks sensitive workspace files and directories and wraps ACP spawn safely", (t) => {
+  const workspace = tempDir(t, "ai-agy-mask-ws-");
+  const outside = tempDir(t, "ai-agy-mask-out-");
+  mkdirSync(join(workspace, "sub"), { recursive: true });
+  mkdirSync(join(workspace, ".ssh"), { recursive: true });
+  mkdirSync(join(workspace, ".agents", "skills"), { recursive: true });
+  writeFileSync(join(workspace, "hello.txt"), "ok\n");
+  writeFileSync(join(workspace, ".env"), "SECRET=1\n");
+  writeFileSync(join(workspace, ".env.example"), "EXAMPLE=1\n");
+  writeFileSync(join(workspace, "sub", ".env.local"), "SECRET=2\n");
+  writeFileSync(join(workspace, "sub", "Auth.Json"), "{}\n");
+  writeFileSync(join(workspace, ".ssh", "id_rsa"), "key\n");
+  writeFileSync(join(workspace, ".agents", "skills", ".env"), "nested\n");
+  writeFileSync(join(workspace, "real-secret.txt"), "linked\n");
+  symlinkSync(join(workspace, "real-secret.txt"), join(workspace, ".netrc"));
+
+  const masks = collectAntigravitySandboxMasks(workspace);
+  assert.deepEqual(masks.files, [
+    join(workspace, ".env"),
+    join(workspace, "real-secret.txt"),
+    join(workspace, "sub", ".env.local"),
+    join(workspace, "sub", "Auth.Json"),
+  ]);
+  assert.deepEqual(masks.directories, [
+    join(workspace, ".agents"),
+    join(workspace, ".ssh"),
+  ]);
+
+  const profile = prepareAntigravityProfile(
+    { AI_ASSISTANT_SECURITY_MODE: "shared", AI_ASSISTANT_WORKSPACE_ROOT: workspace, ANTIGRAVITY_HOME: outside },
+    configuredAntigravityAuth({}),
+    "linux",
+    true,
+  );
+  const wrapped = antigravityAcpSpawnSpec({
+    binary: "/usr/local/bin/antigravity",
+    profile,
+    sandbox: true,
+    sandboxMasks: masks,
+  });
+  assert.equal(wrapped.command, "unshare");
+  assert.equal(wrapped.args[0], "-Ur");
+  assert.equal(wrapped.args[1], "-m");
+  assert.ok(wrapped.args.includes(join(workspace, ".env")));
+  assert.ok(wrapped.args.includes(join(workspace, ".ssh")));
+  assert.deepEqual(wrapped.args.slice(-6), [
+    "/usr/local/bin/antigravity",
+    "acp",
+    "--sandbox",
+    "--gemini-dir",
+    profile.geminiHome,
+    "--app-data-dir",
+    "antigravity-acp",
+  ].slice(-6));
+
+  const direct = antigravityAcpSpawnSpec({
+    binary: "/usr/local/bin/antigravity",
+    profile,
+    sandbox: false,
+    sandboxMasks: masks,
+  });
+  assert.equal(direct.command, "/usr/local/bin/antigravity");
+  assert.equal(direct.args.includes("--sandbox"), false);
+
+  // Sensitive symlink resolving outside the workspace fails closed.
+  const externalSecret = join(outside, "external.env");
+  writeFileSync(externalSecret, "EXT=1\n");
+  symlinkSync(externalSecret, join(workspace, ".npmrc"));
+  assert.throws(() => collectAntigravitySandboxMasks(workspace), /resolves outside the workspace/);
 });
