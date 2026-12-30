@@ -143,3 +143,110 @@ test("messageReactionsResolver reads bot messages, reaction counts, normal/burst
   assert.match(linked, /:pepepizza: \(2: Rubiss \(rubiss\.\), Server Eddie \(eddie_u\)\)/);
   assert.match(linked, /👎 \(1\)/);
 });
+
+test("normal + burst reaction by the same user does not mark truncated or invent voters", async () => {
+  const overlapReaction = {
+    emoji: { id: "153", name: "pepepizza" },
+    count: 2,
+    countDetails: { normal: 1, burst: 1 },
+    users: {
+      fetch: async () => new Map([["10", { id: "10", username: "alice", globalName: "Alice", bot: false }]]),
+    },
+  };
+  const channel = {
+    name: "nintendo",
+    guildId: "1",
+    type: ChannelType.GuildText,
+    isDMBased: () => false,
+    guild: { members: { fetch: async () => ({ id: "requester" }), cache: new Map() } },
+    permissionsFor: () => ({ has: () => true }),
+    messages: {
+      fetch: async () => ({
+        author: { id: "bot", username: "AI Assistant", globalName: null, bot: true },
+        member: null,
+        channel: { name: "nintendo" },
+        content: "poll",
+        createdAt: new Date("2026-12-28T16:00:00Z"),
+        embeds: [],
+        attachments: new Map(),
+        guild: { members: { cache: new Map() } },
+        reactions: { cache: new Map([["pizza", overlapReaction]]) },
+      }),
+    },
+  };
+  const client = { user: { id: "bot" }, channels: { fetch: async () => channel } };
+  const result = await messageReactionsResolver(client as never, "requester")("https://discord.com/channels/1/2/3");
+  assert.equal(result.reactions[0].count, 2);
+  assert.equal(result.reactions[0].users.length, 1);
+  assert.equal(result.reactions[0].truncated, undefined);
+
+  const linked = await resolveMessageLinks("https://discord.com/channels/1/2/3", client as never, "requester");
+  assert.match(linked, /:pepepizza: \(2 reactions, 1 unique: Alice\)/);
+  assert.doesNotMatch(linked, /\+1 more/);
+});
+
+test("resolveMessageLinks stops fetching linked reactions when its abort signal fires", async () => {
+  const controller = new AbortController();
+  let reactionFetches = 0;
+  const messageFetchIds: string[] = [];
+  const channel = {
+    name: "nintendo",
+    guildId: "1",
+    type: ChannelType.GuildText,
+    isDMBased: () => false,
+    guild: { members: { fetch: async () => ({ id: "requester" }), cache: new Map() } },
+    permissionsFor: () => ({ has: () => true }),
+    messages: {
+      fetch: async ({ message }: { message: string }) => {
+        messageFetchIds.push(message);
+        return {
+          author: { id: "bot", username: "AI Assistant", globalName: null, bot: true },
+          member: null,
+          channel: { name: "nintendo" },
+          content: "poll",
+          createdAt: new Date("2026-12-28T16:00:00Z"),
+          embeds: [],
+          attachments: new Map(),
+          guild: { members: { cache: new Map() } },
+          reactions: {
+            cache: new Map([
+              ["first", {
+                emoji: { id: null, name: "👍" },
+                count: 1,
+                countDetails: { normal: 1, burst: 0 },
+                users: {
+                  fetch: async () => {
+                    reactionFetches++;
+                    controller.abort(new Error("cancelled"));
+                    return new Map([["10", { id: "10", username: "alice", globalName: "Alice", bot: false }]]);
+                  },
+                },
+              }],
+              ["second", {
+                emoji: { id: null, name: "👎" },
+                count: 1,
+                countDetails: { normal: 1, burst: 0 },
+                users: { fetch: async () => { reactionFetches++; return new Map(); } },
+              }],
+            ]),
+          },
+        };
+      },
+    },
+  };
+  const client = { user: { id: "bot" }, channels: { fetch: async () => channel } };
+  await assert.rejects(
+    resolveMessageLinks(
+      "https://discord.com/channels/1/2/3 https://discord.com/channels/1/2/4",
+      client as never,
+      "requester",
+      [],
+      () => true,
+      undefined,
+      controller.signal,
+    ),
+    /cancelled/,
+  );
+  assert.deepEqual(messageFetchIds, ["3"]);
+  assert.equal(reactionFetches, 1);
+});

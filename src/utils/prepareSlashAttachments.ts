@@ -40,6 +40,7 @@ export async function prepareSlashAttachments(
     linkedAttachments,
     canIncludeContextAuthor,
     prompt,
+    signal,
   );
   const result = await downloadFileAttachments([
     ...(directAttachment ? [directAttachment] : []),

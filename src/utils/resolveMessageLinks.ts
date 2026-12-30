@@ -51,6 +51,7 @@ export async function resolveMessageLinks(
   contextAttachments: Array<{ url: string; contentType: string | null; name: string; size?: number }> = [],
   canIncludeAuthor: (author: string) => boolean = () => true,
   linkSource = content,
+  signal?: AbortSignal,
 ): Promise<string> {
   const matches = [...linkSource.matchAll(MESSAGE_URL_RE)];
   if (matches.length === 0) return content;
@@ -58,12 +59,14 @@ export async function resolveMessageLinks(
   const contextBlocks: string[] = [];
 
   for (const match of matches.slice(0, 10)) {
+    signal?.throwIfAborted();
     const [, , channelId, messageId] = match;
     const url = match[0];
 
     try {
       if (!requestingUserId) throw new Error("Discord message lookup requires a requesting user.");
       const msg = await readArtifactMessage(client, requestingUserId, url, canIncludeAuthor);
+      signal?.throwIfAborted();
       const channel = msg.channel;
       contextAttachments.push(...msg.attachments.values());
 
@@ -83,7 +86,7 @@ export async function resolveMessageLinks(
         msg.attachments.size > 0
           ? `\n> [+ ${msg.attachments.size} attachment(s)]`
           : "";
-      const { reactions, truncated } = await fetchMessageReactions(msg);
+      const { reactions, truncated } = await fetchMessageReactions(msg, signal);
       const reactionSummary = formatReactionsInline(reactions, truncated);
       const reactionNote = reactionSummary ? `\n> ${reactionSummary}` : "";
 
@@ -91,6 +94,7 @@ export async function resolveMessageLinks(
         `[Context from #${channelName} by ${author} (${date})]:\n${quotedBody}${attachmentNote}${reactionNote}`
       );
     } catch (err) {
+      if (signal?.aborted) throw err;
       const reason = err instanceof Error ? err.message : String(err);
       contextBlocks.push(`[Could not fetch ${url}: ${reason}]`);
     }
