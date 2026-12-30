@@ -1,11 +1,12 @@
 import { ChannelType, PermissionFlagsBits, Routes, type Client, type Message, type ChatInputCommandInteraction } from "discord.js";
 import type { APIMessage } from "discord-api-types/v10";
 import { CHANNEL_SUMMARY_CAPABILITIES, CHANNEL_SUMMARY_SOURCE_INSTRUCTIONS } from "../common/channelSummaryContract.js";
+import { summarizeApiReactions } from "./discordReactions.js";
 
 const SCAN_LIMIT = CHANNEL_SUMMARY_CAPABILITIES.limits.scannedMessages;
 const TEXT_LIMIT = CHANNEL_SUMMARY_CAPABILITIES.limits.sourceCharacters;
 type Invocation = Message | ChatInputCommandInteraction;
-type Search = { before?: string; author?: string; mentions?: string; attachmentsOnly?: boolean; around?: string };
+type Search = { before?: string; author?: string; mentions?: string; attachmentsOnly?: boolean; around?: string; includeBots?: boolean };
 type Range = { kind: "last" } | { kind: "recent"; count: number } | { kind: "after"; id: string } | { kind: "time"; timestamp: number };
 
 export function isChannelSummaryRequest(prompt: string): boolean {
@@ -105,7 +106,7 @@ async function retrieveChannelSummary(invocation: Invocation, prompt: string, ra
           anchorFound = true; anchor = `https://discord.com/channels/${invocation.guildId}/${channel.id}/${message.id}`; done = true; break;
         }
         if ((range.kind === "after" && BigInt(message.id) <= BigInt(range.id)) || (range.kind === "time" && Date.parse(message.timestamp) <= range.timestamp)) { done = true; break; }
-        if (message.author.bot || !canIncludeAuthor(message.author.id)) continue;
+        if (message.author.bot ? !search.includeBots : !canIncludeAuthor(message.author.id)) continue;
         if (search.author && message.author.id !== search.author) continue;
         if (search.mentions && !message.mentions.some(user => user.id === search.mentions)) continue;
         if (search.attachmentsOnly && !message.attachments.length) continue;
@@ -120,21 +121,27 @@ async function retrieveChannelSummary(invocation: Invocation, prompt: string, ra
     let clipped = false;
     // Keep the newest complete records within the context budget, then reverse.
     for (const message of selected) {
+      const reactions = summarizeApiReactions(message.reactions);
       const record = JSON.stringify({
         author: message.author.global_name ?? message.author.username,
         authorId: message.author.id,
+        ...(message.author.bot ? { bot: true } : {}),
         timestamp: message.timestamp,
         url: `https://discord.com/channels/${invocation.guildId}/${channel.id}/${message.id}`,
         text: message.content,
         attachments: message.attachments.length,
         files: message.attachments.length ? message.attachments.map(file => ({ id: file.id, name: file.filename })) : undefined,
+        reactions: reactions.length ? reactions : undefined,
       });
       if (size + record.length + 1 > TEXT_LIMIT) { clipped = true; break; }
       records.push(record); size += record.length + 1;
     }
     signal?.throwIfAborted();
     const partial = !done || clipped;
-    return `[Channel summary source]\n${CHANNEL_SUMMARY_SOURCE_INSTRUCTIONS}\n${JSON.stringify({ channelId: channel.id, range, anchor, nextBefore: range.kind === "time" && partial && !search.around ? (clipped ? selected[records.length - 1]?.id : before) : undefined, scanned, included: records.length, partial, coverage: partial ? "PARTIAL: retrieval or text limit reached; older messages omitted" : "Requested range retrieved", exclusions: "Bot messages and authors excluded by access policy are omitted. Attachments are counted, not read.", empty: records.length === 0 })}\n${records.reverse().join("\n")}\n[/Channel summary source]\n\n${prompt}`;
+    const exclusions = search.includeBots
+      ? "Authors excluded by access policy are omitted. Attachments are counted, not read. Reaction counts are included; use fetch_message_reactions for who reacted."
+      : "Bot messages and authors excluded by access policy are omitted. Attachments are counted, not read. Reaction counts are included; use fetch_message_reactions for who reacted.";
+    return `[Channel summary source]\n${CHANNEL_SUMMARY_SOURCE_INSTRUCTIONS}\n${JSON.stringify({ channelId: channel.id, range, anchor, nextBefore: range.kind === "time" && partial && !search.around ? (clipped ? selected[records.length - 1]?.id : before) : undefined, scanned, included: records.length, partial, coverage: partial ? "PARTIAL: retrieval or text limit reached; older messages omitted" : "Requested range retrieved", exclusions, empty: records.length === 0 })}\n${records.reverse().join("\n")}\n[/Channel summary source]\n\n${prompt}`;
   } catch {
     return notice("Discord history could not be retrieved. Please try again; no complete summary is available.");
   }
@@ -150,7 +157,13 @@ export function channelHistoryResolver(invocation: Invocation, client: Client, c
   } as Invocation;
   return async (args: Record<string, unknown>, signal?: AbortSignal): Promise<string> => {
     if (!source.guildId) throw new Error("Channel history is unavailable in DMs. Use the existing conversation context.");
-    const fields: Record<string, string[]> = { previous_message: [], recent: ["count"], after_message: ["message_url"], around_message: ["message_id"], relative_time: ["amount", "unit", "before", "author_id", "mentions_id", "attachments_only"] };
+    const fields: Record<string, string[]> = {
+      previous_message: ["include_bots"],
+      recent: ["count", "include_bots"],
+      after_message: ["message_url", "include_bots"],
+      around_message: ["message_id", "include_bots"],
+      relative_time: ["amount", "unit", "before", "author_id", "mentions_id", "attachments_only", "include_bots"],
+    };
     const kind = typeof args.range === "string" ? args.range : "";
     if (!Object.hasOwn(fields, kind) || Object.keys(args).some(key => !["run_id", "range", ...fields[kind]].includes(key))) throw new Error("Choose one supported range without additional constraints.");
     const integer = (value: unknown, limit: number): number => {
@@ -169,7 +182,9 @@ export function channelHistoryResolver(invocation: Invocation, client: Client, c
     }
     if (kind === "around_message" && !search.around) throw new Error("Provide a message_id.");
     if (args.attachments_only !== undefined && args.attachments_only !== "true") throw new Error("Use true for attachments_only.");
+    if (args.include_bots !== undefined && args.include_bots !== "true") throw new Error("Use true for include_bots.");
     search.attachmentsOnly = args.attachments_only === "true";
+    search.includeBots = args.include_bots === "true";
     let range: Range;
     if (kind === "previous_message") range = { kind: "last" };
     else if (kind === "around_message") range = { kind: "recent", count: 21 };

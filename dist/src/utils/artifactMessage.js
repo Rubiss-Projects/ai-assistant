@@ -1,4 +1,5 @@
 import { ChannelType, PermissionFlagsBits } from "discord.js";
+import { fetchMessageReactions } from "./discordReactions.js";
 export function discordMessageLocation(value) {
     try {
         const url = new URL(value);
@@ -37,6 +38,49 @@ export function artifactMessageResolver(client, requester, canIncludeAuthor = ()
         return { candidates: candidates.slice(0, 20) };
     };
 }
+function summarizeEmbeds(embeds) {
+    return embeds.slice(0, 10).flatMap((embed) => {
+        const lines = [];
+        if (embed.author?.name)
+            lines.push(`Author: ${embed.author.name}`);
+        if (embed.title)
+            lines.push(`Title: ${embed.title}`);
+        if (embed.description)
+            lines.push(embed.description);
+        for (const field of embed.fields)
+            lines.push(`${field.name}: ${field.value}`);
+        if (embed.footer?.text)
+            lines.push(`Footer: ${embed.footer.text}`);
+        const summary = lines.join("\n").trim();
+        return summary ? [summary.slice(0, 1500)] : [];
+    });
+}
+/** Host-bound Discord message & reaction reader; permissions stay in the host callback. */
+export function messageReactionsResolver(client, requester, canIncludeAuthor = () => true) {
+    return async (url, signal) => {
+        signal?.throwIfAborted();
+        const message = await readArtifactMessage(client, requester, url, canIncludeAuthor);
+        signal?.throwIfAborted();
+        const location = discordMessageLocation(url);
+        const { reactions, truncated } = await fetchMessageReactions(message, signal);
+        const embeds = summarizeEmbeds(message.embeds ?? []);
+        const author = message.member?.displayName ?? message.author.globalName ?? message.author.username;
+        return {
+            url: `https://discord.com/channels/${location.guild}/${location.channel}/${location.message}`,
+            channelId: location.channel,
+            messageId: location.message,
+            author,
+            authorId: message.author.id,
+            ...(message.author.bot ? { bot: true } : {}),
+            timestamp: message.createdAt.toISOString(),
+            text: (message.content ?? "").slice(0, 4000),
+            ...(embeds.length ? { embeds } : {}),
+            attachments: message.attachments?.size ?? 0,
+            reactions,
+            ...(truncated ? { reactionsTruncated: true } : {}),
+        };
+    };
+}
 export async function readArtifactMessage(client, requester, url, canIncludeAuthor = () => true) {
     const location = discordMessageLocation(url);
     if (!location)
@@ -66,7 +110,7 @@ export async function readArtifactMessage(client, requester, url, canIncludeAuth
         }
     }
     const message = await channel.messages.fetch({ message: location.message, force: true });
-    if (!canIncludeAuthor(message.author.id))
+    if (!message.author.bot && !canIncludeAuthor(message.author.id))
         throw new Error("This message is excluded by the bot's context policy.");
     return message;
 }

@@ -19,6 +19,7 @@ export class ArtifactTools {
   private queue: Promise<unknown> = Promise.resolve();
   private calls = 0;
   private historyCalls = 0;
+  private reactionCalls = 0;
   private downloadedBytes = 0;
   private candidates = new Map<string, ArtifactCandidate>();
   private downloads = new Map<string, unknown>();
@@ -67,6 +68,11 @@ export class ArtifactTools {
         if (!this.options?.resolveChannelHistory || this.options.contextProfile === "scheduled" || this.options.contextProfile === "ephemeral") throw new Error("Channel history is unavailable for this run.");
         if (++this.historyCalls > (this.options.transportContext ? 3 : 32)) throw new Error("Channel history call limit reached for this response.");
         return abortable(this.options.resolveChannelHistory(args, this.controller.signal), this.controller.signal);
+      }
+      if (name === "fetch_message_reactions") {
+        if (!this.options?.resolveMessageReactions || this.options.contextProfile === "ephemeral") throw new Error("Discord message reaction retrieval is unavailable for this run.");
+        if (++this.reactionCalls > 16) throw new Error("Message reaction call limit reached for this response.");
+        return abortable(this.options.resolveMessageReactions(String(args.url), this.controller.signal), this.controller.signal);
       }
       if (name === "fetch_webpage") return this.webpage(args);
       if (name === "report_lookup") return this.reportLookup(args);

@@ -3,7 +3,7 @@ import { runTimeoutMessage } from '../../sessionManager.js';
 import { chunkForDiscord } from '../../common/chunkForDiscord.js';
 import { executeDiscordTurn } from './turn.js';
 import { channelHistoryResolver } from '../../utils/channelSummary.js';
-import { artifactMessageResolver } from '../../utils/artifactMessage.js';
+import { artifactMessageResolver, messageReactionsResolver } from '../../utils/artifactMessage.js';
 import { prepareSlashAttachments } from '../../utils/prepareSlashAttachments.js';
 import { progressMessage } from '../../common/progressMessage.js';
 import { interactionSessionKey } from '../../common/discordSessionKey.js';
@@ -28,6 +28,7 @@ export async function handleChat(interaction, sessions, canIncludeContextAuthor 
             userInstructionContext: { guildId: interaction.guildId, userId: interaction.user.id, userDisplayName: interaction.user.displayName ?? interaction.user.username },
             resolveChannelHistory: channelHistoryResolver(interaction, interaction.client, canIncludeContextAuthor),
             resolveArtifactMessage: artifactMessageResolver(interaction.client, interaction.user.id, canIncludeContextAuthor),
+            resolveMessageReactions: messageReactionsResolver(interaction.client, interaction.user.id, canIncludeContextAuthor),
             onProgress: async ({ elapsedMs }) => { await durableReply.edit(progressMessage(elapsedMs)); },
         }, async (response, destination) => {
             const chunks = chunkForDiscord(response.content);

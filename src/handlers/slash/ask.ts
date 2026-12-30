@@ -1,5 +1,5 @@
 import { channelHistoryResolver } from "../../utils/channelSummary.js";
-import { artifactMessageResolver } from "../../utils/artifactMessage.js";
+import { artifactMessageResolver, messageReactionsResolver } from "../../utils/artifactMessage.js";
 import { ChatInputCommandInteraction, Message } from "discord.js";
 import { SessionManager, chunkForDiscord, runTimeoutMessage } from "../../sessionManager.js";
 import { prepareSlashAttachments } from "../../utils/prepareSlashAttachments.js";
@@ -54,6 +54,7 @@ export async function handleAsk(
             userInstructionContext: { guildId: interaction.guildId, userId: interaction.user.id, userDisplayName: interaction.user.displayName ?? interaction.user.username },
             resolveChannelHistory: channelHistoryResolver(interaction, interaction.client, canIncludeContextAuthor),
             resolveArtifactMessage: artifactMessageResolver(interaction.client, interaction.user.id, canIncludeContextAuthor),
+            resolveMessageReactions: messageReactionsResolver(interaction.client, interaction.user.id, canIncludeContextAuthor),
             onProgress: ({ elapsedMs }) => durableReply!.edit(progressMessage(elapsedMs)).then(() => {}),
           },
         );

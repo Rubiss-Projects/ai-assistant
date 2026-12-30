@@ -185,6 +185,7 @@ test("AI scheduling isolates sessions and workspaces, filters context, binds loo
       assert.doesNotMatch(prompt, /Excluded author|Old AI output/);
       assert.match(prompt, /fetch_webpage/);
       await assert.rejects(options.resolveArtifactMessage!("https://discord.com/channels/200/999/1"), /destination channel/);
+      await assert.rejects(options.resolveMessageReactions!("https://discord.com/channels/200/999/1"), /destination channel/);
       return { content: "Summary", attachments: [] };
     },
     forgetSession: async () => {},

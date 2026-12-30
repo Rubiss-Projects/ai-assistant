@@ -1,4 +1,5 @@
 import { readArtifactMessage } from "./artifactMessage.js";
+import { fetchMessageReactions, formatReactionsInline } from "./discordReactions.js";
 // Matches https://discord.com/channels/{guildId}/{channelId}/{messageId}
 const MESSAGE_URL_RE = /https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d+|@me)\/(\d+)\/(\d+)/g;
 /**
@@ -63,7 +64,10 @@ export async function resolveMessageLinks(content, client, requestingUserId, con
             const attachmentNote = msg.attachments.size > 0
                 ? `\n> [+ ${msg.attachments.size} attachment(s)]`
                 : "";
-            contextBlocks.push(`[Context from #${channelName} by ${author} (${date})]:\n${quotedBody}${attachmentNote}`);
+            const { reactions, truncated } = await fetchMessageReactions(msg);
+            const reactionSummary = formatReactionsInline(reactions, truncated);
+            const reactionNote = reactionSummary ? `\n> ${reactionSummary}` : "";
+            contextBlocks.push(`[Context from #${channelName} by ${author} (${date})]:\n${quotedBody}${attachmentNote}${reactionNote}`);
         }
         catch (err) {
             const reason = err instanceof Error ? err.message : String(err);
