@@ -6,7 +6,7 @@ import { chunkForDiscord } from "../../common/chunkForDiscord.js";
 import { resolveMessageLinks } from "../../utils/resolveMessageLinks.js";
 import { resolveDiscordContext } from "../../utils/resolveDiscordContext.js";
 import { downloadFileAttachments, prepareDownloadedAttachments } from "../../utils/downloadAttachments.js";
-import { artifactMessageResolver } from "../../utils/artifactMessage.js";
+import { artifactMessageResolver, messageReactionsResolver } from "../../utils/artifactMessage.js";
 import { enrichDiscordRequest } from "../../utils/discordKnowledge.js";
 import { progressMessage } from "../../common/progressMessage.js";
 import { deliverDiscordAttachments, discordTextOptions } from "../../common/discordResponse.js";
@@ -120,6 +120,7 @@ export async function handleMention(
         userInstructionContext: { guildId: message.guildId, userId: message.author.id, userDisplayName: message.author.displayName ?? message.author.username },
         resolveChannelHistory: channelHistoryResolver(message, client, canIncludeContextAuthor),
         resolveArtifactMessage: artifactMessageResolver(client, message.author.id, canIncludeContextAuthor),
+        resolveMessageReactions: messageReactionsResolver(client, message.author.id, canIncludeContextAuthor),
         onProgress: ({ elapsedMs }) => {
           progressUpdates = progressUpdates.catch(() => {}).then(async () => {
             const content = progressMessage(elapsedMs);

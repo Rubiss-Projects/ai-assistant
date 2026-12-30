@@ -1,5 +1,6 @@
 import { Client, Embed } from "discord.js";
 import { readArtifactMessage } from "./artifactMessage.js";
+import { fetchMessageReactions, formatReactionsInline } from "./discordReactions.js";
 
 // Matches https://discord.com/channels/{guildId}/{channelId}/{messageId}
 const MESSAGE_URL_RE =
@@ -82,9 +83,12 @@ export async function resolveMessageLinks(
         msg.attachments.size > 0
           ? `\n> [+ ${msg.attachments.size} attachment(s)]`
           : "";
+      const { reactions, truncated } = await fetchMessageReactions(msg);
+      const reactionSummary = formatReactionsInline(reactions, truncated);
+      const reactionNote = reactionSummary ? `\n> ${reactionSummary}` : "";
 
       contextBlocks.push(
-        `[Context from #${channelName} by ${author} (${date})]:\n${quotedBody}${attachmentNote}`
+        `[Context from #${channelName} by ${author} (${date})]:\n${quotedBody}${attachmentNote}${reactionNote}`
       );
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);

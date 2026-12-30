@@ -185,7 +185,7 @@ test("real MCP stdio transport lists and calls tools, isolates sessions, and rev
   const client = new Client({ name: "artifact-test", version: "1" });
   await client.connect(new StdioClientTransport({ ...config, stderr: "pipe" }));
   t.after(() => client.close());
-  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), ["fetch_channel_history", "fetch_webpage", "report_lookup", "fetch_artifact", "attach_file", "transcode_video"]);
+  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), ["fetch_channel_history", "fetch_message_reactions", "fetch_webpage", "report_lookup", "fetch_artifact", "attach_file", "transcode_video"]);
   let runId: string;
   const response = await captureAgentArtifacts(workspace, (run) => sessions.run("session-a", run, [], undefined, async (runtime) => {
     runId = runtime.id;
@@ -235,9 +235,10 @@ test("Slack artifact tools use its attachment capability independently of Discor
   const textOnly = new ArtifactTools(createArtifactRun(workspace),
     { transportContext: { platform: "cli", history: false, attachments: false } });
   t.after(() => textOnly.close());
-  for (const name of ["fetch_artifact", "attach_file", "transcode_video"]) {
+  for (const name of ["fetch_message_reactions", "fetch_artifact", "attach_file", "transcode_video"]) {
     await assert.rejects(textOnly.call(name, { run_id: textOnly.id }), /Tool unavailable for this transport/);
   }
+  await assert.rejects(runtime.call("fetch_message_reactions", { run_id: runtime.id, url: "https://discord.com/channels/1/2/3" }), /Tool unavailable for this transport/);
 });
 
 test("provider configuration enables only the host artifact bridge in shared mode", async (t) => {
@@ -249,7 +250,7 @@ test("provider configuration enables only the host artifact bridge in shared mod
   const codex = codexClientOptions(workspace, config);
   assert.match(codex.configOverrides![0], /^mcp_servers=\{artifact_tools=/);
   assert.deepEqual([...codex.configOverrides![0].matchAll(/"([a-z_]+)"=\{approval_mode="approve"\}/g)].map((match) => match[1]),
-    ["fetch_channel_history", "fetch_webpage", "report_lookup", "fetch_artifact", "attach_file", "transcode_video"]);
+    ["fetch_channel_history", "fetch_message_reactions", "fetch_webpage", "report_lookup", "fetch_artifact", "attach_file", "transcode_video"]);
   assert.doesNotMatch(codex.configOverrides![0], /default_tools_approval_mode/);
   assert.equal(codex.env?.AI_ARTIFACT_BRIDGE_TOKEN, undefined);
   const openCode = JSON.parse(openCodeChildEnvironment({ AI_ASSISTANT_SECURITY_MODE: "shared" }, config).OPENCODE_CONFIG_CONTENT);

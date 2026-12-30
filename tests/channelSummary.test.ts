@@ -289,3 +289,35 @@ test("three-week search resumes past 1,000 unrelated posts and finds a specific 
   assert.match(older, /"files":\[\{"id":"456","name":"character.png"\}\]/);
   assert.match(older, /discord.com\/channels\/1\/2\/950/);
 });
+
+test("history tool includes bot messages when include_bots is true and exposes reaction counts", async () => {
+  const { channelHistoryResolver } = await import("../src/utils/channelSummary.js");
+  const botPoll = message(1998, "bot", {
+    author: { id: "bot", username: "AI Assistant", bot: true },
+    content: "tomorrow?",
+    reactions: [
+      { count: 3, emoji: { id: "155", name: "ben_thumbs_up" } },
+      { count: 2, emoji: { id: null, name: "👎" } },
+    ],
+  });
+  const human = message(1999, "friend", {
+    reactions: [{ count: 1, emoji: { id: null, name: "🔥" } }],
+  });
+  const blocked = message(1997, "blocked", { content: "should stay excluded" });
+  const f = fixture([human, botPoll, blocked]);
+  const read = channelHistoryResolver(invocation as never, f.client as never, id => id === "friend");
+
+  const defaultResult = await read({ range: "recent", count: "10" });
+  assert.match(defaultResult, /"included":1/);
+  assert.match(defaultResult, /"reactions":\[\{"emoji":"🔥","count":1\}\]/);
+  assert.doesNotMatch(defaultResult, /tomorrow\?|should stay excluded/);
+
+  const withBots = await read({ range: "recent", count: "10", include_bots: "true" });
+  assert.match(withBots, /"included":2/);
+  assert.match(withBots, /"bot":true/);
+  assert.match(withBots, /tomorrow\?/);
+  assert.match(withBots, /"reactions":\[\{"emoji":":ben_thumbs_up:","id":"155","count":3\},\{"emoji":"👎","count":2\}\]/);
+  assert.doesNotMatch(withBots, /should stay excluded/);
+
+  await assert.rejects(read({ range: "recent", include_bots: "false" }), /include_bots/);
+});

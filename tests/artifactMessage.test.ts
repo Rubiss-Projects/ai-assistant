@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ChannelType, PermissionFlagsBits } from "discord.js";
-import { artifactMessageResolver } from "../src/utils/artifactMessage.js";
+import { ChannelType, PermissionFlagsBits, ReactionType } from "discord.js";
+import { artifactMessageResolver, messageReactionsResolver } from "../src/utils/artifactMessage.js";
+import { resolveMessageLinks } from "../src/utils/resolveMessageLinks.js";
 
 function mockClient(allowed = true, type = ChannelType.GuildText) {
   let reads = 0;
@@ -48,4 +49,97 @@ test("Discord DM lookup is limited to the requester's own bot conversation", asy
   const url = "https://discord.com/channels/@me/2/3";
   assert.equal((await artifactMessageResolver(client as never, "requester")(url)).candidates.length, 3);
   await assert.rejects(artifactMessageResolver(client as never, "another-user")(url), /cannot read/);
+});
+
+test("messageReactionsResolver reads bot messages, reaction counts, normal/burst reactors, and degrades cleanly", async () => {
+  const fetchedTypes: ReactionType[] = [];
+  const pizzaReaction = {
+    emoji: { id: "1539008323129704500", name: "pepepizza" },
+    count: 2,
+    countDetails: { normal: 1, burst: 1 },
+    users: {
+      fetch: async ({ type }: { type: ReactionType }) => {
+        fetchedTypes.push(type);
+        if (type === ReactionType.Normal) {
+          return new Map([["10", { id: "10", username: "rubiss.", globalName: "Rubiss", bot: false }]]);
+        }
+        return new Map([
+          ["10", { id: "10", username: "rubiss.", globalName: "Rubiss", bot: false }],
+          ["20", { id: "20", username: "eddie_u", globalName: "Eddie", bot: false }],
+        ]);
+      },
+    },
+  };
+  const thumbsDownReaction = {
+    emoji: { id: null, name: "👎" },
+    count: 1,
+    countDetails: { normal: 1, burst: 0 },
+    users: {
+      fetch: async () => { throw new Error("reaction removed"); },
+    },
+  };
+  const channel = {
+    name: "nintendo",
+    guildId: "1",
+    type: ChannelType.GuildText,
+    isDMBased: () => false,
+    guild: {
+      members: {
+        fetch: async () => ({ id: "requester" }),
+        cache: new Map([["20", { displayName: "Server Eddie" }]]),
+      },
+    },
+    permissionsFor: () => ({ has: () => true }),
+    messages: {
+      fetch: async () => ({
+        author: { id: "bot", username: "AI Assistant", globalName: null, bot: true },
+        member: null,
+        channel: { name: "nintendo" },
+        content: "<@&911> tomorrow?",
+        createdAt: new Date("2026-12-28T16:00:00Z"),
+        embeds: [],
+        attachments: new Map(),
+        guild: { members: { cache: new Map([["20", { displayName: "Server Eddie" }]]) } },
+        reactions: { cache: new Map([["pizza", pizzaReaction], ["down", thumbsDownReaction]]) },
+      }),
+    },
+  };
+  const client = { user: { id: "bot" }, channels: { fetch: async () => channel } };
+  // Even when canIncludeAuthor only allowlists humans, bot messages remain readable.
+  const canInclude = (id: string) => id === "requester";
+  const result = await messageReactionsResolver(client as never, "requester", canInclude)("https://discord.com/channels/1/2/3");
+
+  assert.equal(result.bot, true);
+  assert.equal(result.author, "AI Assistant");
+  assert.equal(result.text, "<@&911> tomorrow?");
+  assert.deepEqual(fetchedTypes, [ReactionType.Normal, ReactionType.Burst]);
+  assert.deepEqual(result.reactions, [
+    {
+      emoji: ":pepepizza:",
+      id: "1539008323129704500",
+      count: 2,
+      users: [
+        { id: "10", username: "rubiss.", displayName: "Rubiss" },
+        { id: "20", username: "eddie_u", displayName: "Server Eddie" },
+      ],
+    },
+    {
+      emoji: "👎",
+      count: 1,
+      users: [],
+      truncated: true,
+      usersUnavailable: true,
+    },
+  ]);
+
+  const linked = await resolveMessageLinks(
+    "Check https://discord.com/channels/1/2/3",
+    client as never,
+    "requester",
+    [],
+    canInclude,
+  );
+  assert.match(linked, /\[Context from #nintendo by AI Assistant \(2026-12-28\)\]:/);
+  assert.match(linked, /:pepepizza: \(2: Rubiss \(rubiss\.\), Server Eddie \(eddie_u\)\)/);
+  assert.match(linked, /👎 \(1\)/);
 });

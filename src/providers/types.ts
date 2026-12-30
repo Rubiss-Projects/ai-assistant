@@ -105,6 +105,7 @@ export interface SendMessageOptions {
   /** Host-bound current-channel reader. Never supplied by the model or persisted across turns. */
   resolveChannelHistory?: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>;
   resolveArtifactMessage?: (url: string) => Promise<ArtifactMessage>;
+  resolveMessageReactions?: (url: string, signal?: AbortSignal) => Promise<DiscordMessageReactionsResult>;
   /** Host-observed webpage results and source-backed summaries for scheduled lookups. */
   onLookup?: (record: LookupRecord) => void;
   /** Host-captured Discord permissions shared by ruleset and contribution tools. Never model-supplied. */
@@ -128,6 +129,40 @@ export interface ArtifactCandidate {
 
 export interface ArtifactMessage {
   candidates: ArtifactCandidate[];
+}
+
+export interface DiscordReactionCount {
+  emoji: string;
+  id?: string;
+  count: number;
+}
+
+export interface DiscordReactionUser {
+  id: string;
+  username: string;
+  displayName: string;
+  bot?: boolean;
+}
+
+export interface DiscordMessageReaction extends DiscordReactionCount {
+  users: DiscordReactionUser[];
+  truncated?: boolean;
+  usersUnavailable?: boolean;
+}
+
+export interface DiscordMessageReactionsResult {
+  url: string;
+  channelId: string;
+  messageId: string;
+  author: string;
+  authorId: string;
+  bot?: boolean;
+  timestamp: string;
+  text: string;
+  embeds?: string[];
+  attachments: number;
+  reactions: DiscordMessageReaction[];
+  reactionsTruncated?: boolean;
 }
 
 export interface ResponseAttachment {

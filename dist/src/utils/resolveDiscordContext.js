@@ -1,4 +1,5 @@
 import { PermissionFlagsBits } from "discord.js";
+import { formatReactionCountsInline, summarizeCachedReactions } from "./discordReactions.js";
 const REPLY_CONTEXT_LIMIT = 7;
 const RECENT_CONTEXT_LIMIT = 6;
 function quoteLines(value) {
@@ -27,6 +28,10 @@ function formatContextMessage(message, referencedMessageId) {
         .filter((value) => Boolean(value?.trim()));
     if (message.attachments.size > 0) {
         body.push(`[${message.attachments.size} attachment(s)]`);
+    }
+    const reactionSummary = formatReactionCountsInline(summarizeCachedReactions(message));
+    if (reactionSummary) {
+        body.push(reactionSummary);
     }
     return `${author} (${message.createdAt.toISOString()})${marker}:\n${quoteLines(body.join("\n") || "(no text content)")}`;
 }
@@ -60,7 +65,10 @@ export async function resolveDiscordContext(message, content, includeRecentConte
         if (referencedMessageId && !messages.some((candidate) => candidate.id === referencedMessageId)) {
             messages.push(await message.fetchReference());
         }
-        const allowedMessages = messages.filter((candidate) => canIncludeAuthor(candidate.author.id));
+        const botUserId = message.client?.user?.id;
+        const allowedMessages = messages.filter((candidate) => (candidate.id === referencedMessageId && candidate.author.bot)
+            || (botUserId !== undefined && candidate.author.id === botUserId)
+            || canIncludeAuthor(candidate.author.id));
         if (allowedMessages.length === 0)
             return content;
         for (const candidate of allowedMessages) {

@@ -161,3 +161,27 @@ test("reply fetch failures are represented without dropping the prompt", async (
   assert.match(result, /Could not fetch Discord reply context: missing access/);
   assert.match(result, /question$/);
 });
+
+test("reply context includes cached reaction counts and replied-to bot messages", async () => {
+  const botPost = {
+    ...contextMessage("target", "tomorrow?", 1, "AI Assistant"),
+    author: { id: "bot", globalName: null, username: "AI Assistant", bot: true },
+    reactions: {
+      cache: new Map([
+        ["pizza", { emoji: { id: "153", name: "pepepizza" }, count: 2 }],
+        ["down", { emoji: { id: null, name: "👎" }, count: 1 }],
+      ]),
+    },
+  };
+  const message = {
+    id: "invocation",
+    client: { user: { id: "bot" } },
+    reference: { messageId: "target" },
+    channel: { messages: { fetch: async () => new Map([[botPost.id, botPost]]) } },
+    fetchReference: async () => botPost,
+  };
+  const result = await resolveDiscordContext(message as never, "who reacted?", false, id => id === "human");
+  assert.match(result, /AI Assistant .*\[replied-to message\]/);
+  assert.match(result, /tomorrow\?/);
+  assert.match(result, /\[Reactions: :pepepizza: \(2\), 👎 \(1\)\]/);
+});
