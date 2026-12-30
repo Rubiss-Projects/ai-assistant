@@ -143,7 +143,7 @@ export async function handleMention(
       (internalPrompt) => sessions.runEphemeral(key, internalPrompt, signal),
     );
     signal.throwIfAborted();
-    const linkedPrompt = knowledge.isChannelSummary ? knowledge.prompt : await resolveMessageLinks(knowledge.prompt, client, message.author.id, contextAttachments, canIncludeContextAuthor, basePrompt);
+    const linkedPrompt = knowledge.isChannelSummary ? knowledge.prompt : await resolveMessageLinks(knowledge.prompt, client, message.author.id, contextAttachments, canIncludeContextAuthor, basePrompt, signal);
     signal.throwIfAborted();
     let enrichedPrompt = knowledge.isChannelSummary ? linkedPrompt : await resolveDiscordContext(
       message,

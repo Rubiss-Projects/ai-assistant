@@ -8,7 +8,7 @@ export async function prepareSlashAttachments(prompt, client, requestingUserId, 
         ? await enrichDiscordRequest(interaction, prompt, client, canIncludeContextAuthor, infer)
         : { prompt, isChannelSummary: false };
     signal?.throwIfAborted();
-    const enrichedPrompt = knowledge.isChannelSummary ? knowledge.prompt : await resolveMessageLinks(knowledge.prompt, client, requestingUserId, linkedAttachments, canIncludeContextAuthor, prompt);
+    const enrichedPrompt = knowledge.isChannelSummary ? knowledge.prompt : await resolveMessageLinks(knowledge.prompt, client, requestingUserId, linkedAttachments, canIncludeContextAuthor, prompt, signal);
     const result = await downloadFileAttachments([
         ...(directAttachment ? [directAttachment] : []),
         ...linkedAttachments,

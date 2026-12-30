@@ -76,28 +76,39 @@ export async function fetchMessageReactions(
     const users = new Map<string, DiscordReactionUser>();
     let usersUnavailable = false;
 
-    const typesToFetch: ReactionType[] = [];
+    const typesToFetch: Array<{ type: ReactionType; expected?: number }> = [];
     const normalCount = reaction.countDetails?.normal;
     const burstCount = reaction.countDetails?.burst ?? 0;
     if (normalCount === undefined || normalCount > 0 || burstCount === 0) {
-      typesToFetch.push(ReactionType.Normal);
+      typesToFetch.push({ type: ReactionType.Normal, expected: normalCount });
     }
     if (burstCount > 0) {
-      typesToFetch.push(ReactionType.Burst);
+      typesToFetch.push({ type: ReactionType.Burst, expected: burstCount });
     }
 
+    let truncated = false;
     if (typeof reaction.users?.fetch === "function") {
-      for (const type of typesToFetch) {
+      for (const { type, expected } of typesToFetch) {
         signal?.throwIfAborted();
-        if (users.size >= MAX_REACTION_USERS) break;
+        if (users.size >= MAX_REACTION_USERS) {
+          truncated = true;
+          break;
+        }
         try {
           const fetched = await withAbort(
             reaction.users.fetch({ limit: MAX_REACTION_USERS, type }),
             signal,
           );
+          const expectedCount = expected ?? count;
+          if (fetched.size < expectedCount) {
+            truncated = true;
+          }
           for (const user of fetched.values()) {
-            if (users.size >= MAX_REACTION_USERS) break;
             if (users.has(user.id)) continue;
+            if (users.size >= MAX_REACTION_USERS) {
+              truncated = true;
+              break;
+            }
             const memberName = message.guild?.members?.cache?.get(user.id)?.displayName;
             const username = sanitizeLabel(user.username, user.id);
             const displayName = sanitizeLabel(memberName ?? user.globalName ?? user.username, username);
@@ -111,14 +122,15 @@ export async function fetchMessageReactions(
         } catch (error) {
           if (signal?.aborted) throw error;
           usersUnavailable = true;
+          truncated = true;
         }
       }
-    } else {
-      usersUnavailable = count > 0;
+    } else if (count > 0) {
+      usersUnavailable = true;
+      truncated = true;
     }
 
     const userList = [...users.values()];
-    const truncated = userList.length < count;
     results.push({
       emoji,
       ...(id ? { id } : {}),
@@ -147,9 +159,14 @@ export function formatReactionsInline(reactions: readonly DiscordMessageReaction
       return `${reaction.emoji} (${reaction.count})`;
     }
     const visible = reaction.users.slice(0, MAX_INLINE_USERS).map(formatUserLabel);
-    const remaining = Math.max(0, reaction.count - visible.length);
-    const suffix = remaining > 0 ? `, +${remaining} more` : "";
-    return `${reaction.emoji} (${reaction.count}: ${visible.join(", ")}${suffix})`;
+    const hiddenFetched = Math.max(0, reaction.users.length - visible.length);
+    const suffix = reaction.truncated
+      ? hiddenFetched > 0 ? `, +${hiddenFetched}+ more` : ", +more"
+      : hiddenFetched > 0 ? `, +${hiddenFetched} more` : "";
+    const countLabel = !reaction.truncated && reaction.users.length !== reaction.count
+      ? `${reaction.count} reactions, ${reaction.users.length} unique`
+      : String(reaction.count);
+    return `${reaction.emoji} (${countLabel}: ${visible.join(", ")}${suffix})`;
   });
   return `[Reactions: ${parts.join("; ")}${truncated ? "; ..." : ""}]`;
 }

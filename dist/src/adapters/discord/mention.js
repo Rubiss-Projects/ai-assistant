@@ -97,7 +97,7 @@ canIncludeContextAuthor = () => true, options = {}) {
             signal.throwIfAborted();
             const knowledge = await enrichDiscordRequest(message, basePrompt, client, canIncludeContextAuthor, (internalPrompt) => sessions.runEphemeral(key, internalPrompt, signal));
             signal.throwIfAborted();
-            const linkedPrompt = knowledge.isChannelSummary ? knowledge.prompt : await resolveMessageLinks(knowledge.prompt, client, message.author.id, contextAttachments, canIncludeContextAuthor, basePrompt);
+            const linkedPrompt = knowledge.isChannelSummary ? knowledge.prompt : await resolveMessageLinks(knowledge.prompt, client, message.author.id, contextAttachments, canIncludeContextAuthor, basePrompt, signal);
             signal.throwIfAborted();
             let enrichedPrompt = knowledge.isChannelSummary ? linkedPrompt : await resolveDiscordContext(message, linkedPrompt, message.mentions.has(client.user.id), canIncludeContextAuthor, contextAttachments);
             // Add ambient conversation only after host-side intent/link processing so
