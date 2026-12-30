@@ -24,6 +24,7 @@ import {
   antigravityEnvironment,
   antigravityPermissionDecision,
   assertAntigravityWorkspaceSafeForSharedMode,
+  collectAntigravitySandboxMasks,
   configuredAntigravityAuth,
   extractAntigravityModelOptions,
   extractAntigravityThinkingConfig,
@@ -423,6 +424,9 @@ export class AntigravityProvider implements Provider {
     const securityMode = configuredSecurityMode();
     assertAntigravityWorkspaceSafeForSharedMode(params.workingDirectory);
     const profile = prepareAntigravityProfile(process.env, auth);
+    const sandboxMasks = profile.sandboxEnabled
+      ? collectAntigravitySandboxMasks(params.workingDirectory)
+      : undefined;
     const env = antigravityEnvironment(profile, process.env, auth);
     const binary = resolveAntigravityBinary();
     const effectiveSystemPrompt = antigravitySharedSystemPrompt(
@@ -443,6 +447,7 @@ export class AntigravityProvider implements Provider {
       cwd: params.workingDirectory,
       env,
       sandbox: profile.sandboxEnabled,
+      sandboxMasks,
       clientVersion: PACKAGE_VERSION,
       onPermissionRequest: (request) => {
         if (securityMode === "unrestricted") {
