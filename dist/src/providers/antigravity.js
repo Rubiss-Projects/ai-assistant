@@ -33,6 +33,24 @@ export const ANTIGRAVITY_EFFORTS = ["low", "medium", "high", "xhigh"];
 const DEFAULT_ANTIGRAVITY_EFFORT = "high";
 const MAX_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 50 * 1024 * 1024;
+export const ANTIGRAVITY_SHARED_SANDBOX_INSTRUCTIONS = [
+    "In this shared session, terminal commands run automatically inside an isolated read-only, offline Linux sandbox that can read workspace files and this session's spilled step outputs, with writable scratch under /tmp.",
+    "Never request unsandboxed shell execution, native URL fetches, recursive workspace search, or subagents—those are blocked by shared-mode policy and will abort the turn.",
+    "Use host MCP tools for web access, Discord history, attachments, or GitHub contributions, and file editing tools for workspace edits.",
+].join(" ");
+export const ANTIGRAVITY_SHARED_NO_SHELL_INSTRUCTIONS = [
+    "In this shared session, shell execution (run_command), native URL fetches, recursive workspace search, and subagents are disabled and attempting them will abort the turn.",
+    "Use read_file (including for spilled step outputs), file editing tools, and host MCP tools instead.",
+].join(" ");
+/** Appends Antigravity-specific shared-mode tool guidance without modifying unrestricted sessions. */
+export function antigravitySharedSystemPrompt(basePrompt, securityMode, sandboxEnabled) {
+    if (securityMode !== "shared")
+        return basePrompt;
+    const note = sandboxEnabled
+        ? ANTIGRAVITY_SHARED_SANDBOX_INSTRUCTIONS
+        : ANTIGRAVITY_SHARED_NO_SHELL_INSTRUCTIONS;
+    return basePrompt ? `${basePrompt}\n\n${note}` : note;
+}
 function configuredAntigravityModel() {
     return process.env.ANTIGRAVITY_MODEL?.trim() || DEFAULT_ANTIGRAVITY_MODEL;
 }
@@ -257,6 +275,7 @@ export class AntigravityProvider {
         const profile = prepareAntigravityProfile(process.env, auth);
         const env = antigravityEnvironment(profile, process.env, auth);
         const binary = resolveAntigravityBinary();
+        const effectiveSystemPrompt = antigravitySharedSystemPrompt(params.systemPrompt, securityMode, profile.sandboxEnabled);
         let sessionId = params.resume;
         let outputText = "";
         let latestConfigOptions = [];
@@ -267,12 +286,13 @@ export class AntigravityProvider {
             auth,
             cwd: params.workingDirectory,
             env,
+            sandbox: profile.sandboxEnabled,
             clientVersion: PACKAGE_VERSION,
             onPermissionRequest: (request) => {
                 if (securityMode === "unrestricted") {
                     return selectAntigravityPermissionResponse(request, true);
                 }
-                const decision = antigravityPermissionDecision(params.workingDirectory, request, params.githubEnabled, { acpDirectory: profile.acpDirectory, sessionId });
+                const decision = antigravityPermissionDecision(params.workingDirectory, request, params.githubEnabled, { acpDirectory: profile.acpDirectory, sessionId, sandboxEnabled: profile.sandboxEnabled });
                 if (!decision.allow) {
                     lastDeniedReason = decision.reason ?? "This capability is not enabled for shared sessions.";
                     console.warn(`[AntigravityProvider] Denied shared-mode permission (${request.toolCall.kind ?? "unknown"} / ${request.toolCall.title ?? "untitled"}): ${lastDeniedReason}`);
@@ -311,7 +331,7 @@ export class AntigravityProvider {
                     sessionId: params.resume,
                     cwd: params.workingDirectory,
                     mcpServers: params.mcpServers,
-                    systemPrompt: params.systemPrompt,
+                    systemPrompt: effectiveSystemPrompt,
                     init,
                 });
                 sessionId = params.resume;
@@ -320,7 +340,7 @@ export class AntigravityProvider {
                 const created = await client.createSession({
                     cwd: params.workingDirectory,
                     mcpServers: params.mcpServers,
-                    systemPrompt: params.systemPrompt,
+                    systemPrompt: effectiveSystemPrompt,
                     init,
                 });
                 setup = created;
@@ -328,8 +348,8 @@ export class AntigravityProvider {
             }
             await client.setMode(sessionId, "default");
             await this.applyModelAndEffort(client, sessionId, setup, params.model, params.effort, () => latestConfigOptions);
-            const finalText = params.systemPrompt && !antigravityAppendsSystemPrompt(init)
-                ? `${params.systemPrompt}\n\n${promptText}`
+            const finalText = effectiveSystemPrompt && !antigravityAppendsSystemPrompt(init)
+                ? `${effectiveSystemPrompt}\n\n${promptText}`
                 : promptText;
             const blocks = buildPromptBlocks(finalText, params.attachments, init.agentCapabilities?.promptCapabilities?.image === true);
             const startStepIndex = readAntigravityLastStepIndex(profile.geminiHome, sessionId);

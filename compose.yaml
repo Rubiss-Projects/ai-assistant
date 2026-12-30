@@ -36,8 +36,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      # Keep Docker syscall filtering while permitting the Chromium/Codex namespaces.
+      # Keep Docker syscall filtering while permitting Chromium, Codex, and Antigravity namespaces.
       - seccomp=./seccomp.json
+      # Allow Antigravity's Linux sandbox (sbox) to mount a fresh /proc inside its PID/user namespace.
+      # Pair with an AppArmor/LSM profile that retains /proc and /sys write restrictions.
+      - systempaths=unconfined
     pids_limit: 256
 
   browser:

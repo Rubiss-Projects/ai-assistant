@@ -358,8 +358,18 @@ export function assertAntigravityWorkspaceSafeForSharedMode(workingDirectory, so
         cursor = parent;
     }
 }
+/**
+ * Shared-mode terminal sandboxing uses Antigravity's Linux namespace sandbox (`sbox`),
+ * which isolates credentials, cross-session state, PIDs, `/tmp`, and networking while
+ * mounting the workspace read-only. Non-Linux hosts keep `command(*)` denied because
+ * Windows AppContainer exposes paths outside the user profile and macOS Seatbelt is
+ * not audited for shared multi-user deployments.
+ */
+export function antigravitySharedSandboxEnabled(securityMode, platform = process.platform) {
+    return securityMode === "shared" && platform === "linux";
+}
 /** Builds the `antigravity-acp/settings.json` payload matching T3 Code and security mode. */
-export function antigravityProfileSettings(auth, securityMode) {
+export function antigravityProfileSettings(auth, securityMode, platform = process.platform) {
     const gcp = {
         ...(auth.gcpProject ? { project: auth.gcpProject } : {}),
         ...(auth.gcpLocation ? { location: auth.gcpLocation } : {}),
@@ -370,11 +380,21 @@ export function antigravityProfileSettings(auth, securityMode) {
     };
     if (securityMode === "shared") {
         base.agentMode = "";
-        base.toolPermission = "strict";
-        base.permissions = {
-            deny: ["command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)"],
-            ask: ["read_file(*)", "write_file(*)", "mcp(*)"],
-        };
+        if (antigravitySharedSandboxEnabled(securityMode, platform)) {
+            base.enableTerminalSandbox = true;
+            base.toolPermission = "proceed-in-sandbox";
+            base.permissions = {
+                deny: ["unsandboxed(*)", "execute_url(*)", "read_url(*)"],
+                ask: ["read_file(*)", "write_file(*)", "mcp(*)"],
+            };
+        }
+        else {
+            base.toolPermission = "strict";
+            base.permissions = {
+                deny: ["command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)"],
+                ask: ["read_file(*)", "write_file(*)", "mcp(*)"],
+            };
+        }
     }
     return `${JSON.stringify(base, null, 2)}\n`;
 }
@@ -435,8 +455,9 @@ export function prepareAntigravityProfile(source = process.env, auth = configure
         if (platform !== "win32")
             fs.chmodSync(directory, 0o700);
     }
+    const sandboxEnabled = antigravitySharedSandboxEnabled(securityMode, platform);
     const settingsPath = path.join(acpDirectory, "settings.json");
-    fs.writeFileSync(settingsPath, antigravityProfileSettings(auth, securityMode), { mode: 0o600 });
+    fs.writeFileSync(settingsPath, antigravityProfileSettings(auth, securityMode, platform), { mode: 0o600 });
     const helperExecutable = platform === "win32" ? process.execPath.replaceAll("\\", "/") : process.execPath;
     const browserCommand = [helperExecutable, "-e", ANTIGRAVITY_BROWSER_HELPER_SOURCE, "--", "%s"]
         .map(quoteBrowserArgument)
@@ -446,6 +467,7 @@ export function prepareAntigravityProfile(source = process.env, auth = configure
         acpDirectory,
         tokenPath: path.join(acpDirectory, "antigravity-oauth-token"),
         browserCommand,
+        sandboxEnabled,
         caBundlePath: resolveLinuxCaBundle(source, platform),
     };
 }
@@ -756,7 +778,9 @@ export function antigravityPermissionDecision(workingDirectory, request, githubE
     const rawInput = isRecord(toolCall.rawInput) ? toolCall.rawInput : undefined;
     if (toolCall.kind === "execute" ||
         stringField(rawInput, ["CommandLine", "command_line", "commandLine", "command"]) !== undefined) {
-        return deny("Arbitrary shell execution is disabled for this shared provider.");
+        return deny(sessionScope?.sandboxEnabled
+            ? "Unsandboxed shell execution is disabled for this shared provider."
+            : "Arbitrary shell execution is disabled for this shared provider.");
     }
     const titleLower = toolCall.title?.trim().toLowerCase() ?? "";
     if (/\b(?:run_command|bash|shell|invoke_subagent|start_subagent|swarm|browser_subagent|execute_url)\b/.test(titleLower)) {
@@ -967,7 +991,14 @@ export class AntigravityAcpClient {
     protocolVersion = 1;
     constructor(options) {
         this.options = options;
-        this.child = spawn(options.binary, ["acp", "--gemini-dir", options.profile.geminiHome, "--app-data-dir", "antigravity-acp"], {
+        this.child = spawn(options.binary, [
+            "acp",
+            ...(options.sandbox ? ["--sandbox"] : []),
+            "--gemini-dir",
+            options.profile.geminiHome,
+            "--app-data-dir",
+            "antigravity-acp",
+        ], {
             cwd: options.cwd,
             env: options.env,
             stdio: ["pipe", "pipe", "pipe"],

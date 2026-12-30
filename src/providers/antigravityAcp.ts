@@ -38,6 +38,7 @@ export interface AntigravityProfile {
   acpDirectory: string;
   tokenPath: string;
   browserCommand: string;
+  sandboxEnabled: boolean;
   caBundlePath?: string;
 }
 
@@ -509,8 +510,26 @@ export function assertAntigravityWorkspaceSafeForSharedMode(
   }
 }
 
+/**
+ * Shared-mode terminal sandboxing uses Antigravity's Linux namespace sandbox (`sbox`),
+ * which isolates credentials, cross-session state, PIDs, `/tmp`, and networking while
+ * mounting the workspace read-only. Non-Linux hosts keep `command(*)` denied because
+ * Windows AppContainer exposes paths outside the user profile and macOS Seatbelt is
+ * not audited for shared multi-user deployments.
+ */
+export function antigravitySharedSandboxEnabled(
+  securityMode: SecurityMode,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return securityMode === "shared" && platform === "linux";
+}
+
 /** Builds the `antigravity-acp/settings.json` payload matching T3 Code and security mode. */
-export function antigravityProfileSettings(auth: AntigravityAuthConfig, securityMode: SecurityMode): string {
+export function antigravityProfileSettings(
+  auth: AntigravityAuthConfig,
+  securityMode: SecurityMode,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const gcp = {
     ...(auth.gcpProject ? { project: auth.gcpProject } : {}),
     ...(auth.gcpLocation ? { location: auth.gcpLocation } : {}),
@@ -521,11 +540,20 @@ export function antigravityProfileSettings(auth: AntigravityAuthConfig, security
   };
   if (securityMode === "shared") {
     base.agentMode = "";
-    base.toolPermission = "strict";
-    base.permissions = {
-      deny: ["command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)"],
-      ask: ["read_file(*)", "write_file(*)", "mcp(*)"],
-    };
+    if (antigravitySharedSandboxEnabled(securityMode, platform)) {
+      base.enableTerminalSandbox = true;
+      base.toolPermission = "proceed-in-sandbox";
+      base.permissions = {
+        deny: ["unsandboxed(*)", "execute_url(*)", "read_url(*)"],
+        ask: ["read_file(*)", "write_file(*)", "mcp(*)"],
+      };
+    } else {
+      base.toolPermission = "strict";
+      base.permissions = {
+        deny: ["command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)"],
+        ask: ["read_file(*)", "write_file(*)", "mcp(*)"],
+      };
+    }
   }
   return `${JSON.stringify(base, null, 2)}\n`;
 }
@@ -593,8 +621,9 @@ export function prepareAntigravityProfile(
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (platform !== "win32") fs.chmodSync(directory, 0o700);
   }
+  const sandboxEnabled = antigravitySharedSandboxEnabled(securityMode, platform);
   const settingsPath = path.join(acpDirectory, "settings.json");
-  fs.writeFileSync(settingsPath, antigravityProfileSettings(auth, securityMode), { mode: 0o600 });
+  fs.writeFileSync(settingsPath, antigravityProfileSettings(auth, securityMode, platform), { mode: 0o600 });
 
   const helperExecutable = platform === "win32" ? process.execPath.replaceAll("\\", "/") : process.execPath;
   const browserCommand = [helperExecutable, "-e", ANTIGRAVITY_BROWSER_HELPER_SOURCE, "--", "%s"]
@@ -606,6 +635,7 @@ export function prepareAntigravityProfile(
     acpDirectory,
     tokenPath: path.join(acpDirectory, "antigravity-oauth-token"),
     browserCommand,
+    sandboxEnabled,
     caBundlePath: resolveLinuxCaBundle(source, platform),
   };
 }
@@ -826,6 +856,7 @@ function isWebSearchRequest(toolCall: AcpToolCallInfo): boolean {
 export interface AntigravitySessionReadScope {
   acpDirectory: string;
   sessionId?: string;
+  sandboxEnabled?: boolean;
 }
 
 function pathHasSymlinkBetween(root: string, target: string): boolean {
@@ -926,7 +957,11 @@ export function antigravityPermissionDecision(
     toolCall.kind === "execute" ||
     stringField(rawInput, ["CommandLine", "command_line", "commandLine", "command"]) !== undefined
   ) {
-    return deny("Arbitrary shell execution is disabled for this shared provider.");
+    return deny(
+      sessionScope?.sandboxEnabled
+        ? "Unsandboxed shell execution is disabled for this shared provider."
+        : "Arbitrary shell execution is disabled for this shared provider.",
+    );
   }
 
   const titleLower = toolCall.title?.trim().toLowerCase() ?? "";
@@ -1151,6 +1186,8 @@ export interface AntigravityAcpClientOptions {
   cwd: string;
   env: Record<string, string>;
   clientVersion: string;
+  /** Passes `--sandbox` to `antigravity acp` so shared-mode terminal commands stay sandboxed. */
+  sandbox?: boolean;
   onPermissionRequest: (request: AcpPermissionRequest) => Promise<AcpPermissionResponse> | AcpPermissionResponse;
   onSessionUpdate?: (notification: AcpSessionUpdateNotification) => void;
 }
@@ -1172,7 +1209,14 @@ export class AntigravityAcpClient {
   constructor(private readonly options: AntigravityAcpClientOptions) {
     this.child = spawn(
       options.binary,
-      ["acp", "--gemini-dir", options.profile.geminiHome, "--app-data-dir", "antigravity-acp"],
+      [
+        "acp",
+        ...(options.sandbox ? ["--sandbox"] : []),
+        "--gemini-dir",
+        options.profile.geminiHome,
+        "--app-data-dir",
+        "antigravity-acp",
+      ],
       {
         cwd: options.cwd,
         env: options.env,
