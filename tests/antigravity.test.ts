@@ -5,12 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { SessionStore } from "../src/common/sessionStore.js";
-import { AntigravityProvider } from "../src/providers/antigravity.js";
+import {
+  ANTIGRAVITY_SHARED_NO_SHELL_INSTRUCTIONS,
+  ANTIGRAVITY_SHARED_SANDBOX_INSTRUCTIONS,
+  AntigravityProvider,
+  antigravitySharedSystemPrompt,
+} from "../src/providers/antigravity.js";
 import {
   AntigravityBrokenSessionError,
   antigravityEnvironment,
   antigravityPermissionDecision,
   antigravityProfileSettings,
+  antigravitySharedSandboxEnabled,
   antigravityVersionSupported,
   assertAntigravityStateOutsideWorkspace,
   assertAntigravityWorkspaceSafeForSharedMode,
@@ -129,13 +135,40 @@ test("Antigravity profile settings, environment sanitization, and workspace isol
   assert.equal(auth.authMethod, "oauth-personal");
   assert.equal(auth.apiKey, "");
 
+  const linuxProfile = prepareAntigravityProfile(sharedSource, auth, "linux");
+  assert.equal(linuxProfile.sandboxEnabled, true);
+  const linuxSettings = JSON.parse(readFileSync(join(linuxProfile.acpDirectory, "settings.json"), "utf8"));
+  assert.deepEqual(linuxSettings.auth, { type: "oauth-personal" });
+  assert.equal(linuxSettings.enableTerminalSandbox, true);
+  assert.equal(linuxSettings.toolPermission, "proceed-in-sandbox");
+  assert.ok(!linuxSettings.permissions.deny.includes("command(*)"));
+  assert.ok(linuxSettings.permissions.deny.includes("unsandboxed(*)"));
+  assert.ok(linuxSettings.permissions.deny.includes("read_url(*)"));
+  assert.ok(linuxSettings.permissions.ask.includes("read_file(*)"));
+  assert.ok(linuxSettings.permissions.ask.includes("write_file(*)"));
+
+  for (const nonLinux of ["darwin", "win32"] as const) {
+    assert.equal(antigravitySharedSandboxEnabled("shared", nonLinux), false);
+    const nonLinuxSettings = JSON.parse(antigravityProfileSettings(auth, "shared", nonLinux));
+    assert.equal(nonLinuxSettings.enableTerminalSandbox, undefined);
+    assert.equal(nonLinuxSettings.toolPermission, "strict");
+    assert.ok(nonLinuxSettings.permissions.deny.includes("command(*)"));
+    assert.ok(nonLinuxSettings.permissions.deny.includes("unsandboxed(*)"));
+  }
+
+  assert.equal(antigravitySharedSandboxEnabled("unrestricted", "linux"), false);
   const profile = prepareAntigravityProfile(sharedSource, auth);
-  const settings = JSON.parse(readFileSync(join(profile.acpDirectory, "settings.json"), "utf8"));
-  assert.deepEqual(settings.auth, { type: "oauth-personal" });
-  assert.equal(settings.toolPermission, "strict");
-  assert.ok(settings.permissions.deny.includes("command(*)"));
-  assert.ok(settings.permissions.deny.includes("read_url(*)"));
-  assert.ok(settings.permissions.ask.includes("read_file(*)"));
+  assert.equal(profile.sandboxEnabled, process.platform === "linux");
+
+  assert.equal(antigravitySharedSystemPrompt("Base", "unrestricted", true), "Base");
+  assert.equal(
+    antigravitySharedSystemPrompt("Base", "shared", true),
+    `Base\n\n${ANTIGRAVITY_SHARED_SANDBOX_INSTRUCTIONS}`,
+  );
+  assert.equal(
+    antigravitySharedSystemPrompt("Base", "shared", false),
+    `Base\n\n${ANTIGRAVITY_SHARED_NO_SHELL_INSTRUCTIONS}`,
+  );
 
   const env = antigravityEnvironment(profile, sharedSource, auth);
   assert.equal(env.GEMINI_HOME, profile.geminiHome);
@@ -822,14 +855,26 @@ test("shared Antigravity permits read-only access to the active session's spille
   assert.equal(decide("read", tokenFile), false);
   assert.equal(decide("read", symlinkOutput), false);
 
+  // Unsandboxed shell escape attempts stay denied even when Linux terminal sandboxing is enabled.
+  const unsandboxedDecision = antigravityPermissionDecision(
+    workspace,
+    permissionRequest({ kind: "execute", rawInput: { CommandLine: "curl https://example.com" } }),
+    false,
+    { ...scope, sandboxEnabled: true },
+  );
+  assert.equal(unsandboxedDecision.allow, false);
+  assert.match(unsandboxedDecision.reason ?? "", /Unsandboxed shell execution is disabled/i);
+
   // End-to-end check: reading own spilled output succeeds, while a denied action that ends with empty output explains why.
   const binDir = tempDir(t, "ai-agy-spill-bin-");
+  const argvLog = join(binDir, "argv.jsonl");
   const mockBinary = writeMockAcpBinary(
     binDir,
     `
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import readline from "node:readline";
+appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
 const rl = readline.createInterface({ input: process.stdin });
 const pendingPerms = new Map();
 let nextReqId = 100;
@@ -915,5 +960,17 @@ rl.on("line", (line) => {
 
   const blockedResp = await provider.sendMessage("spill-user-2", "TRY_SHELL");
   assert.match(blockedResp.content, /blocked by shared-mode security policy/i);
-  assert.match(blockedResp.content, /Arbitrary shell execution is disabled/i);
+  assert.match(
+    blockedResp.content,
+    process.platform === "linux" ? /Unsandboxed shell execution is disabled/i : /Arbitrary shell execution is disabled/i,
+  );
+
+  const spawnedArgvs = readFileSync(argvLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as string[]);
+  assert.ok(spawnedArgvs.length >= 2);
+  for (const args of spawnedArgvs) {
+    assert.equal(args.includes("--sandbox"), process.platform === "linux");
+  }
 });
