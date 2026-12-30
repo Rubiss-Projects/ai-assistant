@@ -18,7 +18,7 @@ try {
     "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", input]);
   await client.connect(new StdioClientTransport({ ...(await sessions.config("smoke")), stderr: "inherit" }));
   assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name),
-    ["fetch_channel_history", "fetch_webpage", "report_lookup", "fetch_artifact", "attach_file", "transcode_video"]);
+    ["fetch_channel_history", "fetch_message_reactions", "fetch_webpage", "report_lookup", "fetch_artifact", "attach_file", "transcode_video"]);
   const response = await captureAgentArtifacts(workspace, (run) => sessions.run("smoke", run, [{ path: input, binary: true, kind: "file" }], undefined, async (runtime, staged) => {
     const converted = await client.callTool({ name: "transcode_video", arguments: { run_id: runtime.id, path: staged[0].path, codec: "av1" } });
     assert.ok(!converted.isError, JSON.stringify(converted));
